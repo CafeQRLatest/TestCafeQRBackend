@@ -6,6 +6,7 @@ import com.restaurant.pos.common.tenant.TenantContext;
 import com.restaurant.pos.common.exception.ResourceNotFoundException;
 import com.restaurant.pos.common.service.SystemConfigurationService;
 import com.restaurant.pos.common.util.SecurityUtils;
+import com.restaurant.pos.inventory.repository.StockSnapshotRepository;
 import com.restaurant.pos.product.domain.Category;
 import com.restaurant.pos.product.domain.Product;
 import com.restaurant.pos.product.domain.ProductRecipe;
@@ -49,6 +50,7 @@ public class ProductService {
     private final VariantOptionRepository variantOptionRepository;
     private final PricelistRepository pricelistRepository;
     private final SystemConfigurationService systemConfigurationService;
+    private final StockSnapshotRepository stockSnapshotRepository;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
@@ -1239,11 +1241,38 @@ public class ProductService {
         } else {
             // Build lookup map with composite key: ingredientId + "|" + variantOptionId (or "base")
             java.util.Map<String, ProductRecipe> existingByCompositeKey = new java.util.HashMap<>();
+            java.util.Set<String> previouslyActiveKeys = new java.util.HashSet<>();
             for (ProductRecipe er : existing.getRecipeLines()) {
                 if (er.getIngredient() != null && er.getIngredient().getId() != null) {
                     String voKey = er.getVariantOption() != null && er.getVariantOption().getId() != null
                             ? er.getVariantOption().getId().toString() : "base";
-                    existingByCompositeKey.put(er.getIngredient().getId() + "|" + voKey, er);
+                    String key = er.getIngredient().getId() + "|" + voKey;
+                    existingByCompositeKey.put(key, er);
+                    if (er.isActive()) {
+                        previouslyActiveKeys.add(key);
+                    }
+                }
+            }
+            // A product with active recipe lines is sold by deducting its ingredients only, so any
+            // own stock it already holds (e.g. from a purchase) would never be consumed again.
+            // Block newly adding/activating ingredients until that stock is adjusted to zero.
+            if (existing.getId() != null) {
+                for (ProductRecipe recipe : product.getRecipeLines()) {
+                    if (recipe.getIngredient() == null || recipe.getIngredient().getId() == null || !recipe.isActive()) {
+                        continue;
+                    }
+                    String voKey = recipe.getVariantOption() != null && recipe.getVariantOption().getId() != null
+                            ? recipe.getVariantOption().getId().toString() : "base";
+                    if (!previouslyActiveKeys.contains(recipe.getIngredient().getId() + "|" + voKey)) {
+                        if (stockSnapshotRepository.existsByProductIdAndCurrentQuantityGreaterThan(
+                                existing.getId(), java.math.BigDecimal.ZERO)) {
+                            throw new BusinessException("Cannot add ingredients to '" + existing.getName()
+                                    + "' because it has stock on hand. Once ingredients are added, sales deduct"
+                                    + " only the ingredients, so this stock would never be used. Adjust the"
+                                    + " product's stock to zero first, then add ingredients.");
+                        }
+                        break;
+                    }
                 }
             }
 
