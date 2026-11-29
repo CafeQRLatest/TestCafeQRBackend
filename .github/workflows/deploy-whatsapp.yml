@@ -45,22 +45,31 @@ jobs:
           command_timeout: 5m
           script: |
             set -euo pipefail
-            
+
             # Sync latest code into ~/app if present
-            if [ -d "/home/ubuntu/app" ]; then
-              cd /home/ubuntu/app && git pull origin main || true
+            if [ -d "/home/ubuntu/app/.git" ]; then
+              cd /home/ubuntu/app && git pull --ff-only origin main
             fi
-            
+
             cd /home/ubuntu
-            
+
             # Log in to GHCR on the Oracle server to pull the package
             echo "${{ secrets.GITHUB_TOKEN }}" | sudo docker login ghcr.io -u ${{ github.actor }} --password-stdin
-            
-            # Pull whatsapp-gateway image
-            sudo docker-compose pull whatsapp-gateway || sudo docker compose pull whatsapp-gateway || true
-            
-            # Recreate and restart whatsapp-gateway with new image
-            sudo docker-compose up -d --force-recreate whatsapp-gateway || sudo docker compose up -d --force-recreate whatsapp-gateway || true
-            
+
+            if sudo docker compose version &> /dev/null; then
+              COMPOSE_CMD=(sudo docker compose)
+            elif command -v docker-compose &> /dev/null; then
+              COMPOSE_CMD=(sudo docker-compose)
+            else
+              echo "Error: Neither docker compose nor docker-compose found."
+              exit 1
+            fi
+
+            # Validate Compose & .env before restarting whatsapp-gateway only
+            "${COMPOSE_CMD[@]}" config -q
+            "${COMPOSE_CMD[@]}" pull whatsapp-gateway
+            "${COMPOSE_CMD[@]}" up -d --no-deps --force-recreate whatsapp-gateway
+            "${COMPOSE_CMD[@]}" ps whatsapp-gateway
+
             # Clean up old unused images to save disk space
             sudo docker image prune -f
