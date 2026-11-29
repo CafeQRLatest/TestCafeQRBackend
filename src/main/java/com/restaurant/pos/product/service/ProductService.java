@@ -8,6 +8,7 @@ import com.restaurant.pos.common.service.SystemConfigurationService;
 import com.restaurant.pos.common.util.SecurityUtils;
 import com.restaurant.pos.product.domain.Category;
 import com.restaurant.pos.product.domain.Product;
+import com.restaurant.pos.product.domain.ProductChannel;
 import com.restaurant.pos.product.domain.ProductRecipe;
 import com.restaurant.pos.product.domain.Uom;
 import com.restaurant.pos.product.domain.VariantGroup;
@@ -35,6 +36,7 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -523,6 +525,7 @@ public class ProductService {
                     .mrp(product.getMrp())
                     .isAvailable(product.isAvailable())
                     .isDeliveryVisible(product.isDeliveryVisible())
+                    .hiddenChannels(hiddenChannelNames(product))
                     .imageUrl(includeImages ? product.getImageUrl() : null)
                     .categoryId(product.getCategory() != null ? product.getCategory().getId() : null)
                     .categoryName(product.getCategory() != null ? product.getCategory().getName() : null)
@@ -641,6 +644,7 @@ public class ProductService {
                 .price(product.getPrice())
                 .isAvailable(product.isAvailable())
                 .isDeliveryVisible(product.isDeliveryVisible())
+                .hiddenChannels(hiddenChannelNames(product))
                 .imageUrl(product.getImageUrl())
                 .productType(product.getProductType())
                 .isVariant(product.isVariant())
@@ -753,11 +757,27 @@ public class ProductService {
         product.setOrgId(effectiveOrgId);
 
         setProductRelationships(product, clientId, effectiveOrgId);
+        applyHiddenChannels(product, product);
 
         Product saved = productRepository.save(product);
         saved.setIsClientWise(saved.getOrgId() == null);
         invalidatePosProducts(saved.getClientId(), saved.getOrgId());
         return saved;
+    }
+
+    /**
+     * Resolves hidden channels from the request (new field wins, else legacy isDeliveryVisible) onto
+     * {@code target} and keeps the legacy is_delivery_visible column in sync.
+     */
+    private static List<String> hiddenChannelNames(Product product) {
+        return product.getHiddenChannelSet().stream().map(Enum::name).collect(Collectors.toList());
+    }
+
+    private static void applyHiddenChannels(Product target, Product request) {
+        Set<ProductChannel> hidden = ProductChannelPolicy.resolve(target.getHiddenChannelSet(),
+                request.getRequestedHiddenChannels(), request.isDeliveryVisible());
+        target.setHiddenChannelSet(hidden);
+        target.setDeliveryVisible(!hidden.contains(ProductChannel.DELIVERY));
     }
 
     private void setProductRelationships(Product product, UUID clientId, UUID orgId) {
@@ -1002,6 +1022,7 @@ public class ProductService {
             validateProductIntegrityOptimized(product, clientId, effectiveOrgId != null ? effectiveOrgId : orgId, validCategoryIds, validUomIds);
 
             setProductRelationships(product, clientId, effectiveOrgId);
+            applyHiddenChannels(product, product);
             toCreate.add(product);
             result.add(product);
         }
@@ -1112,7 +1133,10 @@ public class ProductService {
         existing.setAvailable(product.isAvailable());
         existing.setImageUrl(product.getImageUrl());
         existing.setActive(product.isActive());
-        existing.setDeliveryVisible(product.isDeliveryVisible());
+        // Ingredients are never orderable, so their stored channels are left untouched.
+        if (!product.isIngredient()) {
+            applyHiddenChannels(existing, product);
+        }
 
         // ERP Fields
         existing.setProductType(normalizeProductType(product));
