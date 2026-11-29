@@ -2,8 +2,10 @@ package com.restaurant.pos.product.service;
 
 import com.restaurant.pos.common.exception.BusinessException;
 import com.restaurant.pos.common.tenant.TenantContext;
+import com.restaurant.pos.inventory.repository.StockSnapshotRepository;
 import com.restaurant.pos.product.domain.Category;
 import com.restaurant.pos.product.domain.Product;
+import com.restaurant.pos.product.domain.ProductRecipe;
 import com.restaurant.pos.product.repository.CategoryRepository;
 import com.restaurant.pos.product.repository.ProductRepository;
 import com.restaurant.pos.product.repository.UomRepository;
@@ -33,6 +35,7 @@ class ProductServiceTest {
 
     private ProductRepository productRepository;
     private CategoryRepository categoryRepository;
+    private StockSnapshotRepository stockSnapshotRepository;
     private ProductService productService;
     private UUID clientId;
     private UUID branchId;
@@ -49,7 +52,8 @@ class ProductServiceTest {
                 mock(VariantGroupRepository.class),
                 mock(VariantOptionRepository.class),
                 mock(PricelistRepository.class),
-                mock(SystemConfigurationService.class)
+                mock(SystemConfigurationService.class),
+                stockSnapshotRepository = mock(StockSnapshotRepository.class)
         );
         clientId = UUID.randomUUID();
         branchId = UUID.randomUUID();
@@ -425,6 +429,72 @@ class ProductServiceTest {
                 .isEqualTo("VEG");
         assertThat(ProductService.normalizeProductType(product)).isEqualTo("NON_VEG");
         assertThat(ProductService.normalizeProductType(blank)).isNull();
+    }
+
+    @Test
+    void addingIngredientsIsBlockedWhenProductHasStockOnHand() {
+        Fixture f = recipeFixture();
+        when(stockSnapshotRepository.existsByProductIdAndCurrentQuantityGreaterThan(f.existing.getId(), BigDecimal.ZERO))
+                .thenReturn(true);
+
+        assertThatThrownBy(() -> productService.updateProduct(f.existing.getId(), f.requestWithRecipe()))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("has stock on hand");
+        assertThat(f.existing.getRecipeLines()).isEmpty();
+    }
+
+    @Test
+    void addingIngredientsIsAllowedWhenProductHasNoStock() {
+        Fixture f = recipeFixture();
+        when(stockSnapshotRepository.existsByProductIdAndCurrentQuantityGreaterThan(f.existing.getId(), BigDecimal.ZERO))
+                .thenReturn(false);
+
+        Product saved = productService.updateProduct(f.existing.getId(), f.requestWithRecipe());
+
+        assertThat(saved.getRecipeLines()).hasSize(1);
+    }
+
+    @Test
+    void editingAlreadyActiveIngredientDoesNotCheckStock() {
+        Fixture f = recipeFixture();
+        f.existing.getRecipeLines().add(ProductRecipe.builder()
+                .ingredient(f.ingredient).quantity(BigDecimal.ONE).product(f.existing).build());
+        when(stockSnapshotRepository.existsByProductIdAndCurrentQuantityGreaterThan(any(), any())).thenReturn(true);
+
+        Product saved = productService.updateProduct(f.existing.getId(), f.requestWithRecipe());
+
+        assertThat(saved.getRecipeLines()).hasSize(1);
+        assertThat(saved.getRecipeLines().get(0).getQuantity()).isEqualByComparingTo("2");
+    }
+
+    private record Fixture(Product existing, Product ingredient) {
+        Product requestWithRecipe() {
+            Product request = Product.builder()
+                    .name(existing.getName())
+                    .price(existing.getPrice())
+                    .category(existing.getCategory())
+                    .isActive(true)
+                    .isAvailable(true)
+                    .build();
+            request.setRecipeLines(new java.util.ArrayList<>(List.of(ProductRecipe.builder()
+                    .ingredient(Product.builder().id(ingredient.getId()).build())
+                    .quantity(new BigDecimal("2"))
+                    .build())));
+            return request;
+        }
+    }
+
+    private Fixture recipeFixture() {
+        Product existing = branchProduct(UUID.randomUUID(), branchId);
+        existing.setRecipeLines(new java.util.ArrayList<>());
+        Product ingredient = branchProduct(UUID.randomUUID(), branchId);
+        ingredient.setName("Milk");
+        ingredient.setIngredient(true);
+        when(productRepository.findById(existing.getId())).thenReturn(Optional.of(existing));
+        when(productRepository.findById(ingredient.getId())).thenReturn(Optional.of(ingredient));
+        when(categoryRepository.findById(existing.getCategory().getId())).thenReturn(Optional.of(existing.getCategory()));
+        when(productRepository.save(any(Product.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        return new Fixture(existing, ingredient);
     }
 
     private Product branchProduct(UUID productId, UUID ownerBranchId) {
