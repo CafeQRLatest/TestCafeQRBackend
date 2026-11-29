@@ -21,6 +21,7 @@ import com.restaurant.pos.payment.service.RazorpayService;
 import com.restaurant.pos.print.domain.PrintJobKind;
 import com.restaurant.pos.print.service.PrintJobService;
 import com.restaurant.pos.product.domain.Product;
+import com.restaurant.pos.product.domain.ProductChannel;
 import com.restaurant.pos.product.repository.ProductRepository;
 import com.restaurant.pos.push.service.PushNotificationService;
 import lombok.RequiredArgsConstructor;
@@ -262,12 +263,7 @@ public class DeliveryCommandService {
                 UUID productId = UUID.fromString(rawProdId);
                 int qty = ((Number) cartItem.get("quantity")).intValue();
 
-                Optional<Product> productOpt = productRepository.findWithCategoryById(productId)
-                        .filter(p -> effectiveClientId.equals(p.getClientId()))
-                        .filter(p -> effectiveOrgId == null || p.getOrgId() == null || new UUID(0L, 0L).equals(p.getOrgId()) || effectiveOrgId.equals(p.getOrgId()))
-                        .filter(Product::isActive)
-                        .filter(Product::isAvailable)
-                        .filter(Product::isDeliveryVisible);
+                Optional<Product> productOpt = findDeliverableProduct(productId, effectiveClientId, effectiveOrgId);
 
                 if (productOpt.isEmpty()) {
                     throw new BusinessException("Invalid or unavailable item: " + productId);
@@ -584,6 +580,20 @@ public class DeliveryCommandService {
         return result;
     }
 
+    /**
+     * Resolves a product a delivery customer may order. The channel is fixed by this endpoint
+     * (never taken from the client), so products hidden on DELIVERY are rejected even when a
+     * request is hand-crafted. Package-private for tests.
+     */
+    Optional<Product> findDeliverableProduct(UUID productId, UUID clientId, UUID orgId) {
+        return productRepository.findWithCategoryById(productId)
+                .filter(p -> clientId.equals(p.getClientId()))
+                .filter(p -> orgId == null || p.getOrgId() == null || new UUID(0L, 0L).equals(p.getOrgId()) || orgId.equals(p.getOrgId()))
+                .filter(Product::isActive)
+                .filter(Product::isAvailable)
+                .filter(p -> p.isVisibleOn(ProductChannel.DELIVERY));
+    }
+
     private String normalizePhone(String phone) {
         if (phone == null) return null;
         String normalized = phone.trim().replaceAll("[\\s()\\-]", "");
@@ -676,12 +686,7 @@ public class DeliveryCommandService {
             UUID productId = UUID.fromString(rawProdId);
             int qty = ((Number) cartItem.get("quantity")).intValue();
 
-            Optional<Product> productOpt = productRepository.findWithCategoryById(productId)
-                    .filter(p -> clientId.equals(p.getClientId()))
-                    .filter(p -> orgUuid == null || p.getOrgId() == null || new UUID(0L, 0L).equals(p.getOrgId()) || orgUuid.equals(p.getOrgId()))
-                    .filter(Product::isActive)
-                    .filter(Product::isAvailable)
-                    .filter(Product::isDeliveryVisible);
+            Optional<Product> productOpt = findDeliverableProduct(productId, clientId, orgUuid);
 
             if (productOpt.isEmpty()) {
                 throw new BusinessException("Invalid or unavailable item: " + productId);

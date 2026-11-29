@@ -12,6 +12,7 @@ import com.restaurant.pos.delivery.mapper.DeliveryDtoMapper;
 import com.restaurant.pos.order.domain.Order;
 import com.restaurant.pos.order.repository.OrderRepository;
 import com.restaurant.pos.product.domain.Product;
+import com.restaurant.pos.product.domain.ProductChannel;
 import com.restaurant.pos.product.repository.ProductRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -332,7 +333,7 @@ public class DeliveryQueryService {
                 .findByClientIdAndOrgIdOrGlobalAndIsActiveTrue(clientId, orgUuid);
 
         return products.stream()
-                .filter(p -> p.isAvailable() && p.isDeliveryVisible())
+                .filter(p -> p.isAvailable() && p.isVisibleOn(ProductChannel.DELIVERY))
                 .map(p -> {
                     Map<String, Object> item = new LinkedHashMap<>();
                     item.put("id",          p.getId());

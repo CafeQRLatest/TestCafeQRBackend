@@ -212,6 +212,26 @@ class ProductServiceTest {
         assertThat(created.isDeliveryVisible()).isFalse();
     }
 
+    @Test
+    void channelOnlyChangeBumpsPosProductsCacheVersion() {
+        com.restaurant.pos.pos.sale.query.PosCacheVersionService versionService =
+                mock(com.restaurant.pos.pos.sale.query.PosCacheVersionService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(productService, "posCacheInvalidationService",
+                new com.restaurant.pos.pos.sale.query.PosCacheInvalidationService(versionService));
+        UUID productId = UUID.randomUUID();
+        Product existing = branchProduct(productId, branchId);
+        Product request = channelRequest(existing);
+        request.setName(existing.getName());
+        request.setPrice(existing.getPrice());
+        request.setRequestedHiddenChannels(List.of("QR_SCAN"));
+        stubUpdate(productId, existing);
+
+        productService.updateProduct(productId, request);
+
+        org.mockito.Mockito.verify(versionService).incrementVersion(
+                com.restaurant.pos.pos.sale.query.PosCacheVersionService.Namespace.PRODUCTS, clientId, branchId);
+    }
+
     private Product channelRequest(Product existing) {
         return Product.builder()
                 .name("Updated")
