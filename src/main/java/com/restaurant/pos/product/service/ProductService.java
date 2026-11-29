@@ -612,6 +612,7 @@ public class ProductService {
                                                 .id(upsell.getUpsellProduct().getId())
                                                 .name(upsell.getUpsellProduct().getName())
                                                 .price(upsell.getUpsellProduct().getPrice())
+                                                .hiddenChannels(hiddenChannelNames(upsell.getUpsellProduct()))
                                                 .build())
                                 .build())
                         .collect(Collectors.toList());
@@ -761,6 +762,8 @@ public class ProductService {
 
         Product saved = productRepository.save(product);
         saved.setIsClientWise(saved.getOrgId() == null);
+        // Responses report the stored channels, not the raw request list.
+        saved.setRequestedHiddenChannels(hiddenChannelNames(saved));
         invalidatePosProducts(saved.getClientId(), saved.getOrgId());
         return saved;
     }
@@ -1347,6 +1350,8 @@ public class ProductService {
 
         Product saved = productRepository.save(existing);
         saved.setIsClientWise(saved.getOrgId() == null);
+        // Responses report the stored channels, not the raw request list.
+        saved.setRequestedHiddenChannels(hiddenChannelNames(saved));
         invalidatePosProducts(saved.getClientId(), saved.getOrgId());
         return saved;
     }

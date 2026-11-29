@@ -9,8 +9,10 @@ import com.restaurant.pos.product.domain.Product;
 import com.restaurant.pos.product.domain.ProductChannel;
 import com.restaurant.pos.product.repository.ProductRepository;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -29,6 +31,7 @@ import java.util.stream.Collectors;
  * </p>
  * The channel is always derived server-side from the order's fulfillment type.
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class ChannelAvailabilityGuard {
@@ -43,8 +46,19 @@ public class ChannelAvailabilityGuard {
      * current tenant are skipped (existence is validated elsewhere).
      */
     public void assertLinesAllowed(Collection<OrderLine> newLines, ProductChannel channel) {
+        List<String> rejected = findHiddenLineNames(newLines, channel, true);
+        if (!rejected.isEmpty()) {
+            throw new BusinessException("Item not available for " + channel.name() + ": " + rejected.get(0));
+        }
+    }
+
+    /**
+     * Names (product name, else line name, else product id) of lines whose product is hidden on
+     * {@code channel}. With {@code firstOnly} the scan stops at the first hit.
+     */
+    private List<String> findHiddenLineNames(Collection<OrderLine> newLines, ProductChannel channel, boolean firstOnly) {
         if (newLines == null || newLines.isEmpty() || channel == null) {
-            return;
+            return List.of();
         }
         List<UUID> productIds = newLines.stream()
                 .filter(Objects::nonNull)
@@ -53,7 +67,7 @@ public class ChannelAvailabilityGuard {
                 .distinct()
                 .toList();
         if (productIds.isEmpty()) {
-            return;
+            return List.of();
         }
 
         UUID tenantId = TenantContext.getCurrentTenant();
@@ -62,15 +76,41 @@ public class ChannelAvailabilityGuard {
                 .filter(p -> tenantId == null || p.getClientId() == null || tenantId.equals(p.getClientId()))
                 .collect(Collectors.toMap(Product::getId, Function.identity(), (a, b) -> a));
 
+        List<String> hidden = new ArrayList<>();
         for (OrderLine line : newLines) {
             if (line == null || line.getProductId() == null) {
                 continue;
             }
             Product product = products.get(line.getProductId());
             if (product != null && !product.isVisibleOn(channel)) {
-                String name = product.getName() != null ? product.getName() : line.getProductName();
-                throw new BusinessException("Item not available for " + channel.name() + ": " + name);
+                String name = product.getName() != null ? product.getName()
+                        : line.getProductName() != null ? line.getProductName() : String.valueOf(product.getId());
+                hidden.add(name);
+                if (firstOnly) {
+                    break;
+                }
             }
+        }
+        return hidden;
+    }
+
+    /**
+     * Offline replays are never rejected; this only records, once per order, which lines the
+     * online check would have rejected. Lookup failures are swallowed so logging can never
+     * block a replay.
+     */
+    private void warnOfflineBypass(Order order) {
+        try {
+            ProductChannel channel = resolvePosChannel(order.getFulfillmentType(), order.getTableNumber());
+            List<String> wouldReject = findHiddenLineNames(order.getLines(), channel, false);
+            if (!wouldReject.isEmpty()) {
+                String ref = order.getSourceLocalRef() != null ? order.getSourceLocalRef()
+                        : order.getId() != null ? order.getId().toString() : "unknown";
+                log.warn("Offline replay {} accepted with items hidden on {}: {}", ref, channel.name(),
+                        String.join(", ", wouldReject));
+            }
+        } catch (RuntimeException e) {
+            log.debug("Offline channel bypass check skipped: {}", e.getMessage());
         }
     }
 
@@ -86,6 +126,7 @@ public class ChannelAvailabilityGuard {
             return;
         }
         if (isOfflineReplay(order.getSyncOrigin(), orderSource)) {
+            warnOfflineBypass(order);
             return;
         }
         assertLinesAllowed(order.getLines(), resolvePosChannel(order.getFulfillmentType(), order.getTableNumber()));

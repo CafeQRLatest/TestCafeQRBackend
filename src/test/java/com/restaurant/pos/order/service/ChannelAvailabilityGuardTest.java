@@ -175,6 +175,66 @@ class ChannelAvailabilityGuardTest {
     }
 
     @Test
+    void offlineReplayWithHiddenLineLogsOneWarningAndStillPasses() {
+        ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger)
+                org.slf4j.LoggerFactory.getLogger(ChannelAvailabilityGuard.class);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            Product burger = product("Burger", Set.of(ProductChannel.TABLE));
+            Product fries = product("Fries", Set.of(ProductChannel.TABLE));
+            Product cola = product("Cola", Set.of());
+            stubProducts(burger, fries, cola);
+            Order order = saleOrder("DINE_IN", "T1", line(burger.getId(), "Burger"),
+                    line(fries.getId(), "Fries"), line(cola.getId(), "Cola"));
+            order.setSyncOrigin("MAIN_OFFLINE");
+            order.setSourceLocalRef("LOCAL-42");
+
+            assertThatCode(() -> guard.assertNewOrderAllowed(order, null)).doesNotThrowAnyException();
+
+            List<ch.qos.logback.classic.spi.ILoggingEvent> warnings = appender.list.stream()
+                    .filter(e -> e.getLevel() == ch.qos.logback.classic.Level.WARN).toList();
+            assertThat(warnings).hasSize(1);
+            String msg = warnings.get(0).getFormattedMessage();
+            assertThat(msg).contains("LOCAL-42").contains("TABLE").contains("Burger").contains("Fries")
+                    .doesNotContain("Cola");
+        } finally {
+            logger.detachAppender(appender);
+        }
+    }
+
+    @Test
+    void offlineReplayWithoutHiddenLinesLogsNothing() {
+        ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger)
+                org.slf4j.LoggerFactory.getLogger(ChannelAvailabilityGuard.class);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            Product cola = product("Cola", Set.of());
+            stubProducts(cola);
+            Order order = saleOrder("DINE_IN", "T1", line(cola.getId(), "Cola"));
+
+            assertThatCode(() -> guard.assertNewOrderAllowed(order, "OFFLINE")).doesNotThrowAnyException();
+            assertThat(appender.list).noneMatch(e -> e.getLevel() == ch.qos.logback.classic.Level.WARN);
+        } finally {
+            logger.detachAppender(appender);
+        }
+    }
+
+    @Test
+    void offlineReplayLookupFailureNeverBlocksTheOrder() {
+        when(productRepository.findByIdIn(anyList())).thenThrow(new RuntimeException("db down"));
+        Order order = saleOrder("DINE_IN", "T1", line(UUID.randomUUID(), "Burger"));
+        order.setSyncOrigin("MAIN_OFFLINE");
+
+        assertThatCode(() -> guard.assertNewOrderAllowed(order, null)).doesNotThrowAnyException();
+    }
+
+    @Test
     void purchaseOrderWithIngredientIsNotChecked() {
         Product flour = product("Flour", Set.of());
         flour.setIngredient(true);
