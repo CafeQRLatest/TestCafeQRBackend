@@ -526,12 +526,14 @@ public class ProductService {
                     .imageUrl(includeImages ? product.getImageUrl() : null)
                     .categoryId(product.getCategory() != null ? product.getCategory().getId() : null)
                     .categoryName(product.getCategory() != null ? product.getCategory().getName() : null)
+                    .categoryActive(product.getCategory() != null ? product.getCategory().isActive() : null)
                     .uomId(product.getUom() != null ? product.getUom().getId() : null)
                     .uomName(product.getUom() != null ? product.getUom().getName() : null)
                     .uomPrecision(product.getUom() != null ? product.getUom().getUomPrecision() : 0)
                     .productCode(product.getProductCode())
                     .barcode(product.getBarcode())
                     .taxRate(product.getTaxRate())
+                    .purchaseTaxRate(product.getPurchaseTaxRate())
                     .taxCode(product.getTaxCode())
                     .isActive(product.isActive())
                     .isPackagedGood(product.isPackagedGood())
@@ -649,6 +651,7 @@ public class ProductService {
                 .isVariablePrice(product.isVariablePrice())
                 .productCode(product.getProductCode())
                 .taxRate(product.getTaxRate())
+                .purchaseTaxRate(product.getPurchaseTaxRate())
                 .taxCode(product.getTaxCode())
                 .mrp(product.getMrp())
                 .costPrice(product.getCostPrice())
@@ -1130,6 +1133,7 @@ public class ProductService {
         existing.setProductCode(newCode);
 
         existing.setTaxRate(product.getTaxRate());
+        existing.setPurchaseTaxRate(product.getPurchaseTaxRate());
         existing.setTaxCode(product.getTaxCode());
         existing.setMrp(product.getMrp());
         existing.setCostPrice(product.getCostPrice());

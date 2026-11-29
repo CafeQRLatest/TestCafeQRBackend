@@ -89,7 +89,9 @@ public class Product extends AuditableEntity {
     private String productCode;
     
     // Global ERP Financials & Inventory
+    /** Sales tax rate. Purchases use {@link #purchaseTaxRate}; the two are independent. */
     private BigDecimal taxRate;
+    private BigDecimal purchaseTaxRate;
     private String taxCode;
     private BigDecimal mrp;
     private BigDecimal costPrice;

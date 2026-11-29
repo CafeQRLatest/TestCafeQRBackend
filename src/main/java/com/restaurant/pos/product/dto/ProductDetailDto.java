@@ -50,6 +50,7 @@ public class ProductDetailDto {
 
     private String productCode;
     private BigDecimal taxRate;
+    private BigDecimal purchaseTaxRate;
     private String taxCode;
     private BigDecimal mrp;
     private BigDecimal costPrice;
