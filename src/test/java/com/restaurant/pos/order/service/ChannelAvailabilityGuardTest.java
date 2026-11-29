@@ -79,6 +79,16 @@ class ChannelAvailabilityGuardTest {
     }
 
     @Test
+    void takeawayOrderAcceptsProductHiddenOnEveryOtherChannel() {
+        Product burger = product("Burger", Set.of(ProductChannel.DELIVERY, ProductChannel.QR_SCAN, ProductChannel.TABLE));
+        stubProducts(burger);
+        List<OrderLine> lines = List.of(line(burger.getId(), "Burger"));
+
+        assertThatCode(() -> guard.assertLinesAllowed(lines, ProductChannel.TAKEAWAY))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
     void ingredientIsRejectedOnEveryChannel() {
         Product flour = product("Flour", Set.of());
         flour.setIngredient(true);

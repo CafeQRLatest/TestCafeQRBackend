@@ -38,6 +38,13 @@ public final class PosCacheKeys {
     public static final String PREFIX_PRODUCT_PAGE = "pos:products:page:";
     public static final String PREFIX_CUSTOMER_QUICK = "pos:customers:quick:";
 
+    /**
+     * Shape marker for keys holding POS product items. Bump it when fields are added to
+     * {@code PosProductSummaryDto}/{@code ProductBean} so entries cached in the old shape are not served
+     * ("hc" = items carry hiddenChannels; an old entry would otherwise read as "nothing hidden").
+     */
+    public static final String PRODUCT_ITEM_SHAPE = "hc";
+
     // ═══════════════════════════════════════════════════════════════════════
     // BASE TTL CONSTANTS
     // ═══════════════════════════════════════════════════════════════════════
@@ -109,7 +116,7 @@ public final class PosCacheKeys {
     }
 
     public static String initialProducts(UUID clientId, UUID orgId, long version) {
-        return PREFIX_INITIAL_PRODUCTS + clientId + ":" + orgId + ":v" + version;
+        return PREFIX_INITIAL_PRODUCTS + clientId + ":" + orgId + ":v" + version + ":" + PRODUCT_ITEM_SHAPE;
     }
 
     public static String initialProducts(UUID clientId, UUID orgId) {
@@ -131,7 +138,7 @@ public final class PosCacheKeys {
     /** Channel is part of the key so a TABLE list is never served from a TAKEAWAY entry. */
     public static String productSearch(UUID clientId, UUID orgId, long version, UUID categoryId, String search, int limit,
                                        ProductChannel channel) {
-        return PREFIX_PRODUCT_SEARCH + clientId + ":" + orgId + ":v" + version + ":"
+        return PREFIX_PRODUCT_SEARCH + clientId + ":" + orgId + ":v" + version + ":" + PRODUCT_ITEM_SHAPE + ":"
                 + channelSegment(channel) + ":"
                 + (categoryId != null ? categoryId : "all") + ":"
                 + (search != null ? search.toLowerCase() : "all") + ":"
@@ -157,7 +164,7 @@ public final class PosCacheKeys {
     /** Channel is part of the key so a TABLE page is never served from a TAKEAWAY entry. */
     public static String productPage(UUID clientId, UUID orgId, long version, UUID categoryId, String search, int limit,
                                      String cursor, ProductChannel channel) {
-        return PREFIX_PRODUCT_PAGE + clientId + ":" + orgId + ":v" + version + ":"
+        return PREFIX_PRODUCT_PAGE + clientId + ":" + orgId + ":v" + version + ":" + PRODUCT_ITEM_SHAPE + ":"
                 + channelSegment(channel) + ":"
                 + (categoryId != null ? categoryId : "all") + ":"
                 + (search != null ? search.toLowerCase() : "all") + ":"

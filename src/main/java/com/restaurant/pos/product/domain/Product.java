@@ -72,7 +72,7 @@ public class Product extends AuditableEntity {
         if (isIngredient || (productType != null && "INGREDIENT".equalsIgnoreCase(productType.trim()))) {
             return false;
         }
-        return !getHiddenChannelSet().contains(channel);
+        return !channel.isFilterable() || !getHiddenChannelSet().contains(channel);
     }
 
     @Column(columnDefinition = "TEXT")

@@ -238,7 +238,7 @@ class ProductServiceTest {
         Product parent = branchProduct(productId, branchId);
         Product child = branchProduct(UUID.randomUUID(), branchId);
         child.setName("Fries");
-        child.setHiddenChannels("TAKEAWAY,DELIVERY");
+        child.setHiddenChannels("QR_SCAN,DELIVERY");
         parent.getUpsells().add(com.restaurant.pos.product.domain.ProductUpsell.builder()
                 .parentProduct(parent).upsellProduct(child).isActive(true).build());
         when(productRepository.findById(productId)).thenReturn(Optional.of(parent));
@@ -247,7 +247,7 @@ class ProductServiceTest {
 
         assertThat(upsells).hasSize(1);
         assertThat(upsells.get(0).getUpsellProduct().getHiddenChannels())
-                .containsExactly("DELIVERY", "TAKEAWAY");
+                .containsExactly("DELIVERY", "QR_SCAN");
     }
 
     @Test
@@ -284,15 +284,15 @@ class ProductServiceTest {
         UUID productId = UUID.randomUUID();
         Product existing = branchProduct(productId, branchId);
         Product request = channelRequest(existing);
-        request.setRequestedHiddenChannels(List.of("TAKEAWAY"));
+        request.setRequestedHiddenChannels(List.of("TAKEAWAY", "QR_SCAN"));
         stubUpdate(productId, existing);
 
         Product saved = productService.updateProduct(productId, request);
         saved.setCategory(null); // keep the JSON to the product's own fields
         com.fasterxml.jackson.databind.JsonNode json = new com.fasterxml.jackson.databind.ObjectMapper()
-                .findAndRegisterModules().valueToTree(saved);
+                .registerModule(new com.restaurant.pos.common.config.JacksonConfig().hibernate6Module()).valueToTree(saved);
 
-        assertThat(json.get("hiddenChannels").toString()).isEqualTo("[\"TAKEAWAY\"]");
+        assertThat(json.get("hiddenChannels").toString()).isEqualTo("[\"QR_SCAN\"]");
     }
 
     private Product channelRequest(Product existing) {

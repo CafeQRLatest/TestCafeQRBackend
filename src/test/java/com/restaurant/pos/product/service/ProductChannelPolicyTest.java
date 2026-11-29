@@ -37,6 +37,18 @@ class ProductChannelPolicyTest {
     }
 
     @Test
+    void requestedTakeawayIsDropped() {
+        Set<ProductChannel> result = ProductChannelPolicy.resolve(Set.of(), List.of("TAKEAWAY", "QR_SCAN"), true);
+        assertThat(result).containsExactly(QR_SCAN);
+    }
+
+    @Test
+    void strayCurrentTakeawayIsDroppedOnLegacyPath() {
+        Set<ProductChannel> result = ProductChannelPolicy.resolve(Set.of(ProductChannel.TAKEAWAY, QR_SCAN), null, true);
+        assertThat(result).containsExactly(QR_SCAN);
+    }
+
+    @Test
     void emptyRequestedListClearsAll() {
         Set<ProductChannel> result = ProductChannelPolicy.resolve(Set.of(QR_SCAN, DELIVERY), List.of(), false);
         assertThat(result).isEmpty();

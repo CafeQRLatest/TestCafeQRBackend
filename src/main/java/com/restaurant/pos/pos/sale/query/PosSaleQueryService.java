@@ -493,7 +493,8 @@ public class PosSaleQueryService {
         // The order mode is not known at bootstrap, so the initial grid is the TAKEAWAY list
         // (spec: "if the mode is unknown, show the TAKEAWAY list"); the channel is part of the key.
         ProductChannel channel = ProductChannel.TAKEAWAY;
-        // ":uom" segment: cached pages written before UOM fields were added must not be served.
+        // ":uom" segment: cached pages written before UOM fields were added must not be served
+        // (the item-shape marker inside initialProducts(...) does the same for hiddenChannels).
         String cacheKey = PosCacheKeys.initialProducts(clientId, orgId, version) + ":uom:ch-" + channel.name() + (includeImages ? "" : ":noimg");
         Optional<PosProductPageDto> cached = redisCacheService.get(cacheKey, PosProductPageDto.class);
         if (cached.isPresent()) {
@@ -571,33 +572,7 @@ public class PosSaleQueryService {
     }
 
     private ProductBean mapProductBean(PosProductSummaryView p, boolean includeImages) {
-        return ProductBean.builder()
-                .id(p.getId())
-                .name(p.getName())
-                .description(p.getDescription())
-                .price(p.getPrice())
-                .costPrice(p.getCostPrice())
-                .mrp(p.getMrp())
-                .isAvailable(p.getIsAvailable())
-                .imageUrl(includeImages ? p.getImageUrl() : null)
-                .categoryId(p.getCategoryId())
-                .categoryName(p.getCategoryName())
-                .productCode(p.getProductCode())
-                .barcode(p.getBarcode())
-                .productType(p.getProductType())
-                .taxRate(p.getTaxRate())
-                .taxCode(p.getTaxCode())
-                .isPackagedGood(p.getIsPackagedGood())
-                .isVariablePrice(p.getIsVariablePrice())
-                .isVariant(p.getIsVariant())
-                .hasVariants(p.getHasVariants())
-                .variantCount(p.getVariantCount())
-                .hasUpsells(p.getHasUpsells())
-                .upsellCount(p.getUpsellCount())
-                .uomName(p.getUomName())
-                .uomShortName(p.getUomShortName())
-                .uomPrecision(p.getUomPrecision() != null ? p.getUomPrecision() : 0)
-                .build();
+        return ProductBean.from(p, includeImages);
     }
 
     private SalesScreenConfiguration mapSalesScreenConfiguration(ConfigurationDto c) {

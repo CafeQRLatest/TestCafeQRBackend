@@ -25,12 +25,12 @@ final class ProductChannelPolicy {
         EnumSet<ProductChannel> result = EnumSet.noneOf(ProductChannel.class);
         if (requestedHidden != null) {
             for (String name : requestedHidden) {
-                ProductChannel.parse(name).ifPresent(result::add);
+                ProductChannel.parse(name).filter(ProductChannel::isFilterable).ifPresent(result::add);
             }
             return result;
         }
         if (current != null) {
-            result.addAll(current);
+            current.stream().filter(ProductChannel::isFilterable).forEach(result::add);
         }
         if (legacyDeliveryVisible) {
             result.remove(ProductChannel.DELIVERY);

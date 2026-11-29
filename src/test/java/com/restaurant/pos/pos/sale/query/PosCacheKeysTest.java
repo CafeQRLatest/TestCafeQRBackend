@@ -33,6 +33,18 @@ class PosCacheKeysTest {
     }
 
     @Test
+    void productKeysCarryHiddenChannelsShapeMarker() {
+        // Entries cached before items carried hiddenChannels must not be served (they would read as "none hidden").
+        String marker = ":" + PosCacheKeys.PRODUCT_ITEM_SHAPE + ":";
+        assertThat(PosCacheKeys.productPage(clientId, orgId, 3L, null, null, 50, null, ProductChannel.TABLE))
+                .contains(marker);
+        assertThat(PosCacheKeys.productSearch(clientId, orgId, 3L, null, null, 20, ProductChannel.TABLE))
+                .contains(marker);
+        assertThat(PosCacheKeys.initialProducts(clientId, orgId, 3L) + ":")
+                .contains(marker);
+    }
+
+    @Test
     void everyChannelGetsItsOwnProductPageKey() {
         long distinct = java.util.Arrays.stream(ProductChannel.values())
                 .map(c -> PosCacheKeys.productPage(clientId, orgId, 1L, null, null, 50, "cursor", c))

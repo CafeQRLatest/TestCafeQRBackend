@@ -30,6 +30,27 @@ class ProductChannelTest {
     }
 
     @Test
+    void takeawayIsNotFilterable() {
+        assertTrue(ProductChannel.DELIVERY.isFilterable());
+        assertTrue(ProductChannel.QR_SCAN.isFilterable());
+        assertTrue(ProductChannel.TABLE.isFilterable());
+        assertEquals(false, ProductChannel.TAKEAWAY.isFilterable());
+    }
+
+    @Test
+    void parseList_dropsTakeaway() {
+        assertEquals(Set.of(ProductChannel.QR_SCAN), ProductChannel.parseList("TAKEAWAY,qr_scan"));
+        assertTrue(ProductChannel.parseList("TAKEAWAY").isEmpty());
+        assertEquals(ProductChannel.TAKEAWAY, ProductChannel.parse("takeaway").orElseThrow());
+    }
+
+    @Test
+    void toCsv_dropsTakeaway() {
+        assertEquals("QR_SCAN", ProductChannel.toCsv(Set.of(ProductChannel.TAKEAWAY, ProductChannel.QR_SCAN)));
+        assertNull(ProductChannel.toCsv(Set.of(ProductChannel.TAKEAWAY)));
+    }
+
+    @Test
     void fromFulfillmentType_mapsKnownTypesAndDefaultsToTakeaway() {
         assertEquals(ProductChannel.TABLE, ProductChannel.fromFulfillmentType("DINE_IN"));
         assertEquals(ProductChannel.TAKEAWAY, ProductChannel.fromFulfillmentType("TAKEAWAY"));

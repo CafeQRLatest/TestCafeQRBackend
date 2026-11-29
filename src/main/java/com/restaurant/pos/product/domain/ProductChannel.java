@@ -3,12 +3,18 @@ package com.restaurant.pos.product.domain;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 public enum ProductChannel {
     DELIVERY, QR_SCAN, TABLE, TAKEAWAY;
+
+    /** Takeaway always sells every sellable product, so it can never be hidden per product. */
+    public boolean isFilterable() {
+        return this != TAKEAWAY;
+    }
 
     public static Optional<ProductChannel> parse(String value) {
         if (value == null) {
@@ -29,16 +35,23 @@ public enum ProductChannel {
         }
         EnumSet<ProductChannel> result = EnumSet.noneOf(ProductChannel.class);
         for (String part : csv.split(",")) {
-            parse(part).ifPresent(result::add);
+            parse(part).filter(ProductChannel::isFilterable).ifPresent(result::add);
         }
         return result;
     }
 
+    /** Filterable channel names in enum order; null/blank/unknown values and TAKEAWAY are dropped. */
+    public static List<String> namesOf(String csv) {
+        return parseList(csv).stream().map(Enum::name).toList();
+    }
+
     public static String toCsv(Collection<ProductChannel> channels) {
-        if (channels == null || channels.isEmpty()) {
+        if (channels == null) {
             return null;
         }
-        return EnumSet.copyOf(channels).stream().map(Enum::name).collect(Collectors.joining(","));
+        String csv = channels.stream().filter(ProductChannel::isFilterable).sorted()
+                .map(Enum::name).collect(Collectors.joining(","));
+        return csv.isEmpty() ? null : csv;
     }
 
     public static ProductChannel fromFulfillmentType(String fulfillmentType) {

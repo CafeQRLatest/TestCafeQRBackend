@@ -269,7 +269,8 @@ public interface PosSaleProjectionRepository extends JpaRepository<Order, UUID> 
             (CAST((SELECT COUNT(*) FROM product_upsells pu WHERE pu.parent_product_id = p.id AND pu.is_active = true) AS integer)) AS upsellCount,
             u.name              AS uomName,
             u.short_name        AS uomShortName,
-            COALESCE(u.uom_precision, 0) AS uomPrecision
+            COALESCE(u.uom_precision, 0) AS uomPrecision,
+            p.hidden_channels   AS hiddenChannels
         FROM products p
         LEFT JOIN categories c ON c.id = p.category_id
         LEFT JOIN uoms u ON u.id = p.uom_id
