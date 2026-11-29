@@ -134,6 +134,184 @@ class ProductServiceTest {
     }
 
     @Test
+    void updateWithHiddenChannelsStoresThemAndKeepsDeliveryFlagInSync() {
+        UUID productId = UUID.randomUUID();
+        Product existing = branchProduct(productId, branchId);
+        existing.setDeliveryVisible(true);
+        Product request = channelRequest(existing);
+        request.setRequestedHiddenChannels(List.of("TABLE"));
+        stubUpdate(productId, existing);
+
+        Product saved = productService.updateProduct(productId, request);
+
+        assertThat(saved.getHiddenChannels()).isEqualTo("TABLE");
+        assertThat(saved.isDeliveryVisible()).isTrue();
+    }
+
+    @Test
+    void updateHidingDeliveryViaHiddenChannelsClearsDeliveryFlag() {
+        UUID productId = UUID.randomUUID();
+        Product existing = branchProduct(productId, branchId);
+        Product request = channelRequest(existing);
+        request.setRequestedHiddenChannels(List.of("DELIVERY"));
+        stubUpdate(productId, existing);
+
+        Product saved = productService.updateProduct(productId, request);
+
+        assertThat(saved.getHiddenChannels()).isEqualTo("DELIVERY");
+        assertThat(saved.isDeliveryVisible()).isFalse();
+    }
+
+    @Test
+    void updateWithLegacyFlagOnlyAddsDeliveryAndKeepsOtherChannels() {
+        UUID productId = UUID.randomUUID();
+        Product existing = branchProduct(productId, branchId);
+        existing.setHiddenChannels("QR_SCAN");
+        Product request = channelRequest(existing);
+        request.setDeliveryVisible(false);
+        stubUpdate(productId, existing);
+
+        Product saved = productService.updateProduct(productId, request);
+
+        assertThat(saved.getHiddenChannels()).isEqualTo("DELIVERY,QR_SCAN");
+        assertThat(saved.isDeliveryVisible()).isFalse();
+    }
+
+    @Test
+    void ingredientUpdateKeepsStoredChannels() {
+        UUID productId = UUID.randomUUID();
+        Product existing = branchProduct(productId, branchId);
+        existing.setIngredient(true);
+        existing.setHiddenChannels("QR_SCAN");
+        existing.setDeliveryVisible(true);
+        Product request = channelRequest(existing);
+        request.setIngredient(true);
+        request.setRequestedHiddenChannels(List.of("TABLE", "DELIVERY"));
+        request.setDeliveryVisible(false);
+        stubUpdate(productId, existing);
+
+        Product saved = productService.updateProduct(productId, request);
+
+        assertThat(saved.getHiddenChannels()).isEqualTo("QR_SCAN");
+        assertThat(saved.isDeliveryVisible()).isTrue();
+    }
+
+    @Test
+    void createWithHiddenChannelsStoresThem() {
+        com.restaurant.pos.product.domain.Category category = com.restaurant.pos.product.domain.Category.builder()
+                .id(UUID.randomUUID()).name("Snacks").build();
+        category.setClientId(clientId);
+        when(categoryRepository.findById(category.getId())).thenReturn(Optional.of(category));
+        when(productRepository.save(any(Product.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        Product input = Product.builder().name("Samosa").price(new BigDecimal("15.00")).category(category).build();
+        input.setRequestedHiddenChannels(List.of("DELIVERY", "TABLE"));
+
+        Product created = productService.createProduct(input);
+
+        assertThat(created.getHiddenChannels()).isEqualTo("DELIVERY,TABLE");
+        assertThat(created.isDeliveryVisible()).isFalse();
+    }
+
+    @Test
+    void channelOnlyChangeBumpsPosProductsCacheVersion() {
+        com.restaurant.pos.pos.sale.query.PosCacheVersionService versionService =
+                mock(com.restaurant.pos.pos.sale.query.PosCacheVersionService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(productService, "posCacheInvalidationService",
+                new com.restaurant.pos.pos.sale.query.PosCacheInvalidationService(versionService));
+        UUID productId = UUID.randomUUID();
+        Product existing = branchProduct(productId, branchId);
+        Product request = channelRequest(existing);
+        request.setName(existing.getName());
+        request.setPrice(existing.getPrice());
+        request.setRequestedHiddenChannels(List.of("QR_SCAN"));
+        stubUpdate(productId, existing);
+
+        productService.updateProduct(productId, request);
+
+        org.mockito.Mockito.verify(versionService).incrementVersion(
+                com.restaurant.pos.pos.sale.query.PosCacheVersionService.Namespace.PRODUCTS, clientId, branchId);
+    }
+
+    @Test
+    void upsellSummaryCarriesHiddenChannelsInEnumOrder() {
+        UUID productId = UUID.randomUUID();
+        Product parent = branchProduct(productId, branchId);
+        Product child = branchProduct(UUID.randomUUID(), branchId);
+        child.setName("Fries");
+        child.setHiddenChannels("QR_SCAN,DELIVERY");
+        parent.getUpsells().add(com.restaurant.pos.product.domain.ProductUpsell.builder()
+                .parentProduct(parent).upsellProduct(child).isActive(true).build());
+        when(productRepository.findById(productId)).thenReturn(Optional.of(parent));
+
+        var upsells = productService.getProduct(productId).getUpsells();
+
+        assertThat(upsells).hasSize(1);
+        assertThat(upsells.get(0).getUpsellProduct().getHiddenChannels())
+                .containsExactly("DELIVERY", "QR_SCAN");
+    }
+
+    @Test
+    void updateResponseCarriesStoredHiddenChannels() {
+        UUID productId = UUID.randomUUID();
+        Product existing = branchProduct(productId, branchId);
+        existing.setHiddenChannels("QR_SCAN");
+        Product request = channelRequest(existing);
+        request.setDeliveryVisible(false);
+        stubUpdate(productId, existing);
+
+        Product saved = productService.updateProduct(productId, request);
+
+        assertThat(saved.getRequestedHiddenChannels()).containsExactly("DELIVERY", "QR_SCAN");
+    }
+
+    @Test
+    void createResponseCarriesStoredHiddenChannelsNotRawRequest() {
+        com.restaurant.pos.product.domain.Category category = com.restaurant.pos.product.domain.Category.builder()
+                .id(UUID.randomUUID()).name("Snacks").build();
+        category.setClientId(clientId);
+        when(categoryRepository.findById(category.getId())).thenReturn(Optional.of(category));
+        when(productRepository.save(any(Product.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        Product input = Product.builder().name("Samosa").price(new BigDecimal("15.00")).category(category).build();
+        input.setRequestedHiddenChannels(List.of("table", "DELIVERY", "bogus"));
+
+        Product created = productService.createProduct(input);
+
+        assertThat(created.getRequestedHiddenChannels()).containsExactly("DELIVERY", "TABLE");
+    }
+
+    @Test
+    void updateResponseSerializesStoredHiddenChannels() throws Exception {
+        UUID productId = UUID.randomUUID();
+        Product existing = branchProduct(productId, branchId);
+        Product request = channelRequest(existing);
+        request.setRequestedHiddenChannels(List.of("TAKEAWAY", "QR_SCAN"));
+        stubUpdate(productId, existing);
+
+        Product saved = productService.updateProduct(productId, request);
+        saved.setCategory(null); // keep the JSON to the product's own fields
+        com.fasterxml.jackson.databind.JsonNode json = new com.fasterxml.jackson.databind.ObjectMapper()
+                .registerModule(new com.restaurant.pos.common.config.JacksonConfig().hibernate6Module()).valueToTree(saved);
+
+        assertThat(json.get("hiddenChannels").toString()).isEqualTo("[\"QR_SCAN\"]");
+    }
+
+    private Product channelRequest(Product existing) {
+        return Product.builder()
+                .name("Updated")
+                .price(new BigDecimal("20.00"))
+                .category(existing.getCategory())
+                .isActive(true)
+                .isAvailable(true)
+                .build();
+    }
+
+    private void stubUpdate(UUID productId, Product existing) {
+        when(productRepository.findById(productId)).thenReturn(Optional.of(existing));
+        when(categoryRepository.findById(existing.getCategory().getId())).thenReturn(Optional.of(existing.getCategory()));
+        when(productRepository.save(any(Product.class))).thenAnswer(invocation -> invocation.getArgument(0));
+    }
+
+    @Test
     void createProductDefaultsToBranchWiseWhenIsClientWiseNotSpecified() {
         TenantContext.setCurrentOrg(branchId);
         com.restaurant.pos.product.domain.Category category = com.restaurant.pos.product.domain.Category.builder()

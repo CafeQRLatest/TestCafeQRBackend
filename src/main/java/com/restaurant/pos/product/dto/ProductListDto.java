@@ -32,6 +32,7 @@ public class ProductListDto {
     private boolean isAvailable;
     @JsonProperty("isDeliveryVisible")
     private boolean isDeliveryVisible;
+    private java.util.List<String> hiddenChannels;
     private String imageUrl;
     private UUID categoryId;
     private String categoryName;
