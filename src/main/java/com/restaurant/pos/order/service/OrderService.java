@@ -40,6 +40,8 @@ import com.restaurant.pos.order.dto.CalculationLineRequest;
 import com.restaurant.pos.order.dto.CalculatedLine;
 import com.restaurant.pos.order.dto.CalculationResult;
 import com.restaurant.pos.order.dto.OrderLineSummaryDto;
+import com.restaurant.pos.order.dto.OrderAddTableRequest;
+import com.restaurant.pos.order.dto.OrderDtoMapper;
 import com.restaurant.pos.order.dto.OrderMoveTableRequest;
 import com.restaurant.pos.order.dto.OrderSettleRequest;
 import com.restaurant.pos.order.dto.OrderSummaryDto;
@@ -90,7 +92,8 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 @SuppressWarnings("null")
 public class OrderService {
-    private static final List<String> CLOSED_SALE_STATUSES = List.of("COMPLETED", "PAID", "CANCELLED", "VOID");
+    /** Statuses that are no longer running orders. MERGED: its items now live on the target order. */
+    private static final List<String> CLOSED_SALE_STATUSES = List.of("COMPLETED", "PAID", "CANCELLED", "VOID", "MERGED");
     private static final int DEFAULT_HISTORY_PAGE_SIZE = 20;
     private static final int MAX_HISTORY_PAGE_SIZE = 5000;
     private static final int MAX_SYNC_ORDER_CHANGES = 200;
@@ -111,7 +114,7 @@ public class OrderService {
             "PENDING", Set.of("CONFIRMED", "CANCELLED"));
 
     private static final Set<String> FINANCIAL_STATUS_NAMES = Set.of(
-            "BILLED", "COMPLETED", "VOID");
+            "BILLED", "COMPLETED", "VOID", "MERGED");
 
     private final OrderRepository orderRepository;
     private final InvoiceRepository invoiceRepository;
@@ -141,6 +144,7 @@ public class OrderService {
     private final LoyaltyCommandService loyaltyCommandService;
     private final org.springframework.context.ApplicationContext applicationContext;
     private final org.springframework.context.ApplicationEventPublisher eventPublisher;
+    private final OrderTableService orderTableService;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
@@ -157,7 +161,7 @@ public class OrderService {
      */
     private final ThreadLocal<Map<String, String>> userNameCache = ThreadLocal.withInitial(java.util.HashMap::new);
 
-    private void recalculateOrderTotals(Order order) {
+    void recalculateOrderTotals(Order order) {
         if (order == null)
             return;
 
@@ -718,28 +722,7 @@ public class OrderService {
         if (order.getOrgId() != null && table.getOrgId() != null && !order.getOrgId().equals(table.getOrgId())) {
             throw new BusinessException("Selected table belongs to another branch.");
         }
-        ensureTableAvailableForOrder(table);
-    }
-
-    private void ensureTableAvailableForOrder(RestaurantTable table) {
-        String status = normalizeTableStatus(table.getStatus());
-        if (!"AVAILABLE".equals(status)) {
-            throw new BusinessException(
-                    "Table " + table.getTableNumber()
-                            + " is currently " + tableStatusLabel(status)
-                            + ". Change it to Available before placing an order.");
-        }
-    }
-
-    private String normalizeTableStatus(String status) {
-        if (status == null || status.isBlank()) {
-            return "AVAILABLE";
-        }
-        return status.trim().toUpperCase();
-    }
-
-    private String tableStatusLabel(String status) {
-        return "MAINTENANCE".equalsIgnoreCase(status) ? "HOLD" : status;
+        TableStatusRules.ensureTableAvailableForOrder(table);
     }
 
     private Order hydrateOrderLines(Order order) {
@@ -1224,11 +1207,45 @@ public class OrderService {
     }
 
     private Order hydrateOrder(Order order) {
-        return hydrateOrderCustomers(hydrateOrderLines(order));
+        Order hydrated = hydrateOrderCustomers(hydrateOrderLines(order));
+        if (hydrated != null) {
+            attachLinkedTables(List.of(hydrated));
+        }
+        return hydrated;
     }
 
     private List<Order> hydrateOrders(List<Order> orders) {
-        return hydrateOrderCustomers(hydrateOrderLines(orders));
+        List<Order> hydrated = hydrateOrderCustomers(hydrateOrderLines(orders));
+        attachLinkedTables(hydrated);
+        return hydrated;
+    }
+
+    /** Page variant of {@link #hydrateOrder}: linked tables for the whole page are fetched in bulk. */
+    private Page<Order> hydratePage(Page<Order> page) {
+        Page<Order> hydrated = page.map(order -> hydrateOrderCustomers(hydrateOrderLines(order)));
+        attachLinkedTables(hydrated.getContent());
+        return hydrated;
+    }
+
+    /** Fills each dine-in order's transient linkedTables with one bulk query for the whole list. */
+    private void attachLinkedTables(List<Order> orders) {
+        if (orders == null || orders.isEmpty()) {
+            return;
+        }
+        List<UUID> orderIds = orders.stream()
+                .filter(order -> order != null && order.getId() != null && order.getTableId() != null)
+                .map(Order::getId)
+                .toList();
+        if (orderIds.isEmpty()) {
+            return;
+        }
+        Map<UUID, List<com.restaurant.pos.order.dto.LinkedTableDto>> byOrder =
+                orderTableService.linkedTablesByOrderId(orderIds);
+        for (Order order : orders) {
+            if (order != null && order.getId() != null) {
+                order.setLinkedTables(byOrder.getOrDefault(order.getId(), new ArrayList<>()));
+            }
+        }
     }
 
     private Order hydrateOrderCustomers(Order order) {
@@ -1461,6 +1478,8 @@ public class OrderService {
                 .fulfillmentType(hydrated.getFulfillmentType())
                 .tableId(hydrated.getTableId())
                 .tableNumber(hydrated.getTableNumber())
+                .tableLabel(OrderDtoMapper.buildTableLabel(hydrated.getTableNumber(), hydrated.getLinkedTables()))
+                .linkedTables(hydrated.getLinkedTables() != null ? hydrated.getLinkedTables() : new ArrayList<>())
                 .customerId(primaryCustomer != null ? primaryCustomer.getId() : hydrated.getCustomerId())
                 .customerName(custName)
                 .customerPhone(custPhone)
@@ -1810,7 +1829,7 @@ public class OrderService {
                     }
                 });
 
-        return ordersPage.map(this::hydrateOrder);
+        return hydratePage(ordersPage);
     }
 
     @Transactional(readOnly = true)
@@ -1825,7 +1844,7 @@ public class OrderService {
             page = orderRepository.findByClientIdAndOrgIdAndOrderTypeOrderByCreatedAtDesc(tenantId, orgId, orderType,
                     pageable);
         }
-        return page.map(this::hydrateOrder);
+        return hydratePage(page);
     }
 
     @Transactional(readOnly = true)
@@ -1967,7 +1986,7 @@ public class OrderService {
         org.springframework.data.jpa.domain.Specification<Order> spec = com.restaurant.pos.order.spec.OrderSpecification
                 .filterBy(criteria, clientId, orgId);
 
-        return orderRepository.findAll(spec, pageable).map(this::hydrateOrder);
+        return hydratePage(orderRepository.findAll(spec, pageable));
     }
 
     @Transactional(readOnly = true)
@@ -2011,6 +2030,7 @@ public class OrderService {
             order.setClientId(TenantContext.getCurrentTenant());
             order.setOrgId(resolveOrderWriteOrgId(order));
             prepareSourceFields(order);
+            List<UUID> additionalTableIds = validateAdditionalTableIds(order);
 
             if (order.getWarehouseId() == null && order.getOrgId() != null) {
                 try {
@@ -2140,6 +2160,14 @@ public class OrderService {
             }
 
             diagnosticPhase = "handle_table_status";
+            if (saved.getTableId() != null) {
+                findTenantTableForOrder(saved.getTableId(), saved.getOrgId())
+                        .ifPresent(table -> orderTableService.registerPrimary(saved, table));
+            }
+            // Joined tables are linked in this same transaction: any failure rolls the order back too.
+            for (UUID additionalTableId : additionalTableIds) {
+                orderTableService.linkTable(saved, additionalTableId);
+            }
             handleTableStatus(saved);
 
             Order hydrated = hydrateOrder(saved);
@@ -2462,6 +2490,7 @@ public class OrderService {
     @Transactional
     public Order updateOrder(UUID id, Order updates) {
         Order oldOrder = getOrder(id);
+        rejectMergedOrder(oldOrder, "update");
 
         if (isDiscountOnlyUpdate(oldOrder, updates)) {
             if (updates.getOrderStatus() != null)
@@ -2566,13 +2595,7 @@ public class OrderService {
             List<Invoice> existingInvoices = invoiceRepository.findByOrderId(saved.getId());
             for (Invoice existingInv : existingInvoices) {
                 if (!"VOID".equalsIgnoreCase(existingInv.getStatus())) {
-                    existingInv.setTotalAmount(preRoundOffTotal(saved));
-                    existingInv.setAmountDue(saved.getGrandTotal());
-                    existingInv.setRoundOffAmount(saved.getRoundOffAmount());
-                    existingInv.setTotalDiscountAmount(saved.getTotalDiscountAmount());
-                    existingInv.setTotalTaxAmount(saved.getTotalTaxAmount());
-                    existingInv.setGrossAmount(saved.getGrossAmount());
-                    existingInv.setTaxableAmount(computeTaxableSum(saved.getLines()));
+                    applyOrderTotalsToInvoice(existingInv, saved);
 
                     if (existingInv.getLines() != null) {
                         for (InvoiceLine invLine : existingInv.getLines()) {
@@ -2582,15 +2605,7 @@ public class OrderService {
                                     .findFirst()
                                     .orElse(null);
                             if (ol != null) {
-                                invLine.setDiscountAmount(ol.getDiscountAmount());
-                                invLine.setManualDiscountAmount(ol.getManualDiscountAmount());
-                                invLine.setManualDiscountPercent(ol.getManualDiscountPercent());
-                                invLine.setAllocatedOrderDiscount(ol.getAllocatedOrderDiscount());
-                                invLine.setTaxAmount(ol.getTaxAmount());
-                                invLine.setLineTotal(ol.getLineTotal());
-                                invLine.setGrossLineAmount(ol.getGrossLineAmount());
-                                invLine.setUnitPriceExTax(ol.getUnitPriceExTax());
-                                invLine.setTaxableAmount(ol.getTaxableAmount());
+                                copyLineAmounts(ol, invLine);
                             }
                         }
                     }
@@ -2952,6 +2967,13 @@ public class OrderService {
         if (oldTableId != null && !oldTableId.equals(saved.getTableId())) {
             setTableStatus(oldTableId, "AVAILABLE", saved.getOrgId());
         }
+        // A revision is a new order row: carry the table links over from the voided revision.
+        orderTableService.transferLinks(oldOrder.getId(), saved);
+        // A revision that is closed immediately releases its tables below, so skip the primary-row churn.
+        if (saved.getTableId() != null && !closesTables(saved)) {
+            findTenantTableForOrder(saved.getTableId(), saved.getOrgId())
+                    .ifPresent(table -> orderTableService.replacePrimary(saved, table));
+        }
         handleTableStatus(saved);
 
         // Inventory Hook: PURCHASE=add stock, SALE=deduct stock on creation
@@ -2998,6 +3020,7 @@ public class OrderService {
             org.springframework.orm.ObjectOptimisticLockingFailureException.class }, maxAttempts = 3, backoff = @org.springframework.retry.annotation.Backoff(delay = 50))
     public Order updateOrderStatus(UUID id, String status, String paymentStatus, String description) {
         Order order = getOrder(id);
+        rejectMergedOrder(order, "change the status of");
         String oldStatus = order.getOrderStatus();
         if (status != null && !status.equalsIgnoreCase(oldStatus)) {
             validateStatusTransition(oldStatus, status.toUpperCase());
@@ -3482,6 +3505,47 @@ public class OrderService {
         return hydrated;
     }
 
+    /** Joins another table to an open order; the table is occupied until the order closes or it is removed. */
+    @Transactional
+    public Order addTable(UUID id, OrderAddTableRequest request) {
+        if (request == null || request.getTableId() == null) {
+            throw new IllegalArgumentException("Table is required");
+        }
+
+        Order order = getOrder(id);
+        ensureOrderCanChange(order, "add a table to");
+        if (order.getTableId() == null) {
+            throw new BusinessException("This order has no table to join another table to.");
+        }
+        UUID tableId = request.getTableId();
+        if (tableId.equals(order.getTableId()) || orderTableService.linkedTableIds(order.getId()).contains(tableId)) {
+            throw new BusinessException("This table is already on the order.");
+        }
+
+        orderTableService.linkTable(order, tableId);
+        handleTableStatus(order);
+        publishOrderStatusUpdate(order);
+        return hydrateOrder(order);
+    }
+
+    /** Releases a joined table from an open order. The primary table can only be changed by moving the order. */
+    @Transactional
+    public Order removeTable(UUID id, UUID tableId) {
+        if (tableId == null) {
+            throw new IllegalArgumentException("Table is required");
+        }
+
+        Order order = getOrder(id);
+        ensureOrderCanChange(order, "remove a table from");
+        if (tableId.equals(order.getTableId())) {
+            throw new BusinessException("The primary table cannot be removed; move the order to another table instead.");
+        }
+
+        orderTableService.unlinkTable(order, tableId);
+        publishOrderStatusUpdate(order);
+        return hydrateOrder(order);
+    }
+
     @Transactional
     public Order moveTable(UUID id, OrderMoveTableRequest request) {
         if (request == null || request.getTableId() == null) {
@@ -3494,7 +3558,7 @@ public class OrderService {
         UUID oldTableId = order.getTableId();
         RestaurantTable targetTable = getTenantTable(request.getTableId());
         if (oldTableId == null || !oldTableId.equals(targetTable.getId())) {
-            ensureTableAvailableForOrder(targetTable);
+            TableStatusRules.ensureTableAvailableForOrder(targetTable);
         }
 
         order.setTableId(targetTable.getId());
@@ -3505,6 +3569,8 @@ public class OrderService {
         if (oldTableId != null && !oldTableId.equals(targetTable.getId())) {
             setTableStatus(oldTableId, "AVAILABLE", saved.getOrgId());
         }
+        findTenantTableForOrder(targetTable.getId(), saved.getOrgId())
+                .ifPresent(table -> orderTableService.replacePrimary(saved, table));
         handleTableStatus(saved);
         publishOrderStatusUpdate(saved);
         return hydrateOrder(saved);
@@ -3675,7 +3741,23 @@ public class OrderService {
                 // Skip soft-deleted / inactive lines — they must not appear on the invoice
                 if (!"Y".equalsIgnoreCase(ol.getIsactive()))
                     continue;
-                InvoiceLine il = InvoiceLine.builder()
+                invoice.addLine(toInvoiceLine(ol));
+            }
+        }
+
+        Invoice savedInvoice = invoiceRepository.save(invoice);
+
+        // Update transient fields on the order so downstream print jobs have them
+        order.setInvoiceNo(savedInvoice.getInvoiceNo());
+        order.setDailyBillNo(savedInvoice.getDailyBillNo());
+
+        accountingPostingService.postInvoice(order, savedInvoice);
+        return savedInvoice;
+    }
+
+    /** Invoice line snapshot of an order line (the fields generateInvoice has always copied). */
+    private InvoiceLine toInvoiceLine(OrderLine ol) {
+        return InvoiceLine.builder()
                         .orderLineId(ol.getId())
                         .productId(ol.getProductId())
                         .variantId(ol.getVariantId())
@@ -3705,18 +3787,28 @@ public class OrderService {
                         .allocatedOrderDiscount(ol.getAllocatedOrderDiscount())
                         .uomPrecision(ol.getUomPrecision())
                         .build();
-                invoice.addLine(il);
-            }
-        }
+    }
 
-        Invoice savedInvoice = invoiceRepository.save(invoice);
+    private void applyOrderTotalsToInvoice(Invoice invoice, Order order) {
+        invoice.setTotalAmount(preRoundOffTotal(order));
+        invoice.setAmountDue(order.getGrandTotal());
+        invoice.setRoundOffAmount(order.getRoundOffAmount());
+        invoice.setTotalDiscountAmount(order.getTotalDiscountAmount());
+        invoice.setTotalTaxAmount(order.getTotalTaxAmount());
+        invoice.setGrossAmount(order.getGrossAmount());
+        invoice.setTaxableAmount(computeTaxableSum(order.getLines()));
+    }
 
-        // Update transient fields on the order so downstream print jobs have them
-        order.setInvoiceNo(savedInvoice.getInvoiceNo());
-        order.setDailyBillNo(savedInvoice.getDailyBillNo());
-
-        accountingPostingService.postInvoice(order, savedInvoice);
-        return savedInvoice;
+    private static void copyLineAmounts(OrderLine ol, InvoiceLine invLine) {
+        invLine.setDiscountAmount(ol.getDiscountAmount());
+        invLine.setManualDiscountAmount(ol.getManualDiscountAmount());
+        invLine.setManualDiscountPercent(ol.getManualDiscountPercent());
+        invLine.setAllocatedOrderDiscount(ol.getAllocatedOrderDiscount());
+        invLine.setTaxAmount(ol.getTaxAmount());
+        invLine.setLineTotal(ol.getLineTotal());
+        invLine.setGrossLineAmount(ol.getGrossLineAmount());
+        invLine.setUnitPriceExTax(ol.getUnitPriceExTax());
+        invLine.setTaxableAmount(ol.getTaxableAmount());
     }
 
     @Transactional
@@ -3902,17 +3994,54 @@ public class OrderService {
         return saved;
     }
 
+    /** Rejects duplicate ids and the primary table before anything is linked; returns the ids to join. */
+    private List<UUID> validateAdditionalTableIds(Order order) {
+        List<UUID> requested = order.getAdditionalTableIds();
+        if (requested == null || requested.isEmpty()) {
+            return List.of();
+        }
+        if (order.getTableId() == null) {
+            throw new BusinessException("Select a primary table before joining additional tables.");
+        }
+        Set<UUID> seen = new java.util.HashSet<>();
+        for (UUID tableId : requested) {
+            if (tableId == null) {
+                throw new BusinessException("Additional table id must not be null.");
+            }
+            if (tableId.equals(order.getTableId())) {
+                throw new BusinessException("The primary table cannot also be joined as an additional table.");
+            }
+            if (!seen.add(tableId)) {
+                throw new BusinessException("The same table cannot be joined to an order twice.");
+            }
+        }
+        return List.copyOf(requested);
+    }
+
+    /** True when the order is settled or cancelled, i.e. its tables are released rather than occupied. */
+    private boolean closesTables(Order order) {
+        return "COMPLETED".equalsIgnoreCase(order.getOrderStatus()) ||
+                "CANCELLED".equalsIgnoreCase(order.getOrderStatus()) ||
+                "PAID".equalsIgnoreCase(order.getPaymentStatus());
+    }
+
     private void handleTableStatus(Order order) {
         if (order.getTableId() == null)
             return;
 
-        boolean shouldRelease = "COMPLETED".equalsIgnoreCase(order.getOrderStatus()) ||
-                "CANCELLED".equalsIgnoreCase(order.getOrderStatus()) ||
-                "PAID".equalsIgnoreCase(order.getPaymentStatus());
+        boolean shouldRelease = closesTables(order);
 
         String nextStatus = shouldRelease
                 ? "AVAILABLE"
                 : "BILLED".equalsIgnoreCase(order.getOrderStatus()) ? "BILLED" : "OCCUPIED";
+
+        // Every linked (merged) table follows the order; the single-table update below is the
+        // fallback for orders created before order_tables existed (no rows to release/occupy).
+        if (shouldRelease) {
+            orderTableService.releaseAll(order);
+        } else {
+            orderTableService.occupyAll(order);
+        }
 
         findTenantTableForOrder(order.getTableId(), order.getOrgId()).ifPresent(table -> {
             if (!nextStatus.equalsIgnoreCase(String.valueOf(table.getStatus()))) {
@@ -3948,7 +4077,18 @@ public class OrderService {
         });
     }
 
-    private void ensureOrderCanChange(Order order, String action) {
+    /**
+     * A MERGED order's items now live on the order it was merged into; changing, billing or
+     * settling it would charge those items twice. Edits (updateOrder) and status patches do not go
+     * through ensureOrderCanChange, so they call this directly.
+     */
+    private static void rejectMergedOrder(Order order, String action) {
+        if (order != null && "MERGED".equalsIgnoreCase(order.getOrderStatus())) {
+            throw new IllegalStateException("Cannot " + action + " a merged order");
+        }
+    }
+
+    void ensureOrderCanChange(Order order, String action) {
         if (order == null) {
             throw new ResourceNotFoundException("Order not found");
         }
@@ -3956,6 +4096,7 @@ public class OrderService {
         if ("CANCELLED".equalsIgnoreCase(status) || "VOID".equalsIgnoreCase(status)) {
             throw new IllegalStateException("Cannot " + action + " a " + status.toLowerCase() + " order");
         }
+        rejectMergedOrder(order, action);
         if (!"settle".equalsIgnoreCase(action)
                 && !"cancel".equalsIgnoreCase(action)
                 && order.getOrderType() != OrderType.PURCHASE
@@ -3977,7 +4118,42 @@ public class OrderService {
         });
     }
 
-    private void voidUnpaidLinkedInvoices(Order order, String reason) {
+    /**
+     * Brings the order's open (non-void) invoices in line with the order after lines were added from
+     * another order (merge): header totals set as the discount-edit path sets them, existing invoice
+     * lines re-copied from their order line, a new invoice line for each active order line not on the
+     * invoice yet (built as generateInvoice builds it), then the journal is replaced. Callers make
+     * sure no invoice is paid or part-paid.
+     */
+    void resyncOpenInvoices(Order order, String reason) {
+        for (Invoice invoice : invoiceRepository.findByOrderId(order.getId())) {
+            if (isVoidStatus(invoice.getStatus()) || isVoidStatus(invoice.getDocStatus())) {
+                continue;
+            }
+            applyOrderTotalsToInvoice(invoice, order);
+            java.util.Map<UUID, InvoiceLine> byOrderLine = new java.util.HashMap<>();
+            for (InvoiceLine invLine : invoice.getLines()) {
+                if (invLine.getOrderLineId() != null) {
+                    byOrderLine.put(invLine.getOrderLineId(), invLine);
+                }
+            }
+            for (OrderLine ol : order.getLines()) {
+                if (!"Y".equalsIgnoreCase(ol.getIsactive())) {
+                    continue;
+                }
+                InvoiceLine existing = byOrderLine.get(ol.getId());
+                if (existing != null) {
+                    copyLineAmounts(ol, existing);
+                } else {
+                    invoice.addLine(toInvoiceLine(ol));
+                }
+            }
+            invoiceRepository.save(invoice);
+            accountingPostingService.replaceInvoiceJournal(order, invoice, reason);
+        }
+    }
+
+    void voidUnpaidLinkedInvoices(Order order, String reason) {
         invoiceRepository.findByOrderId(order.getId()).forEach(invoice -> {
             if (!Boolean.TRUE.equals(invoice.getIsPaid())) {
                 if (!isVoidStatus(invoice.getStatus()) && !isVoidStatus(invoice.getDocStatus())) {
@@ -4290,6 +4466,10 @@ public class OrderService {
     }
 
     private void deductStockForSale(Order order) {
+        // A MERGED order's items moved to the target order and are deducted with it.
+        if (order == null || "MERGED".equalsIgnoreCase(order.getOrderStatus())) {
+            return;
+        }
         // Idempotency guard: skip if stock was already deducted for this order
         if (Boolean.TRUE.equals(order.getIsStockDeducted())) {
             log.debug("Stock already deducted for order {} — skipping", order.getId());
@@ -4667,7 +4847,7 @@ public class OrderService {
         }
     }
 
-    private void publishOrderStatusUpdate(Order order) {
+    void publishOrderStatusUpdate(Order order) {
         if (order == null)
             return;
 
@@ -4911,6 +5091,11 @@ public class OrderService {
 
         // Only sales earn loyalty points (never purchases or expenses)
         if (!isSaleOrder(order)) {
+            return BigDecimal.ZERO;
+        }
+
+        // A MERGED order's items earn on the target order; counting them here too would double-award.
+        if ("MERGED".equalsIgnoreCase(order.getOrderStatus())) {
             return BigDecimal.ZERO;
         }
 
