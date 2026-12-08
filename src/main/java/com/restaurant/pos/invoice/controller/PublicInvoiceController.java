@@ -157,6 +157,7 @@ public class PublicInvoiceController {
                         .taxRate(l.getTaxRate())
                         .lineTotal(l.getLineTotal() != null ? l.getLineTotal() : BigDecimal.ZERO)
                         .description(l.getDescription())
+                        .lineName(l.getLineName())
                         .build());
             }
         }

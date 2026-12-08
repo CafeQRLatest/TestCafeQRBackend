@@ -355,7 +355,7 @@ public class SalesQueryService {
         if (!orders.isEmpty()) {
             List<UUID> orderIds = orders.stream().map(order -> order.getId()).toList();
             MapSqlParameterSource linesParams = new MapSqlParameterSource("orderIds", orderIds);
-            String linesSql = "SELECT id, order_id, product_id, variant_id, product_name, category_name, is_packaged_good, quantity, unit_of_measure, uom_precision, unit_price, tax_rate, tax_amount, discount_amount, line_total, gross_line_amount, unit_price_ex_tax, taxable_amount, tax_type, description " +
+            String linesSql = "SELECT id, order_id, product_id, variant_id, product_name, category_name, is_packaged_good, quantity, unit_of_measure, uom_precision, unit_price, tax_rate, tax_amount, discount_amount, line_total, gross_line_amount, unit_price_ex_tax, taxable_amount, tax_type, description, line_name " +
                     "FROM order_lines " +
                     "WHERE order_id IN (:orderIds) AND isactive = 'Y' " +
                     "ORDER BY order_id, created_at, id";
@@ -387,6 +387,7 @@ public class SalesQueryService {
                         .taxableAmount((BigDecimal) row.get("taxable_amount"))
                         .taxType(taxTypeStr != null ? com.restaurant.pos.order.domain.TaxType.valueOf(taxTypeStr) : null)
                         .description((String) row.get("description"))
+                        .lineName((String) row.get("line_name"))
                         .build();
 
                 linesByOrderId.computeIfAbsent(orderId, k -> new ArrayList<>()).add(lineDto);

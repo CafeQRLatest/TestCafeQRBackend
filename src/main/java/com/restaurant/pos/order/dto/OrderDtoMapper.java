@@ -342,6 +342,7 @@ public class OrderDtoMapper {
                 .allocatedOrderDiscount(line.getAllocatedOrderDiscount())
                 .isPackagedGood(line.getIsPackagedGood())
                 .description(line.getDescription())
+                .lineName(line.getLineName())
                 .build();
     }
 
@@ -525,6 +526,7 @@ public class OrderDtoMapper {
                 line.setDiscountAmount(lineReq.getDiscountAmount());
                 line.setLineTotal(lineReq.getLineTotal());
                 line.setDescription(lineReq.getDescription());
+                line.setLineName(normalizeLineName(lineReq.getLineName()));
                 applyTaxLineFields(line, lineReq);
                 order.addLine(line);
             }
@@ -618,6 +620,7 @@ public class OrderDtoMapper {
                 line.setDiscountAmount(lineReq.getDiscountAmount());
                 line.setLineTotal(lineReq.getLineTotal());
                 line.setDescription(lineReq.getDescription());
+                line.setLineName(normalizeLineName(lineReq.getLineName()));
                 applyTaxLineFields(line, lineReq);
                 existing.addLine(line);
             }
@@ -696,10 +699,18 @@ public class OrderDtoMapper {
                 line.setDiscountAmount(lineReq.getDiscountAmount());
                 line.setLineTotal(lineReq.getLineTotal());
                 line.setDescription(lineReq.getDescription());
+                line.setLineName(normalizeLineName(lineReq.getLineName()));
                 applyTaxLineFields(line, lineReq);
                 order.addLine(line);
             }
         }
         return order;
+    }
+
+    private static String normalizeLineName(String raw) {
+        if (raw == null) return null;
+        String t = raw.trim();
+        if (t.isEmpty()) return null;
+        return t.length() > 255 ? t.substring(0, 255) : t;
     }
 }

@@ -73,6 +73,7 @@ public class PublicDigitalInvoiceDto {
     public static class LineItemDto {
         private UUID productId;
         private String productName;
+        private String lineName;
         private BigDecimal quantity;
         private BigDecimal unitPrice;
         private BigDecimal taxRate;

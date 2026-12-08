@@ -257,6 +257,9 @@ public class OrderResponseDto {
         @Schema(description = "Line notes")
         private String description;
 
+        @Schema(description = "Per-order display name for this line (open-price items)")
+        private String lineName;
+
         @Schema(description = "Pre-discount gross line amount")
         private BigDecimal grossLineAmount;
 

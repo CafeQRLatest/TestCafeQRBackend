@@ -42,6 +42,10 @@ public class InvoiceLine {
     @Column(name = "product_name")
     private String productName;
 
+    /** Per-order display name for open-price items (snapshot of order_lines.line_name). */
+    @Column(name = "line_name", length = 255)
+    private String lineName;
+
     @Column(name = "category_name")
     private String categoryName;
 

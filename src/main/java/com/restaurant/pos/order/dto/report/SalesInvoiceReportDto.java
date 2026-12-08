@@ -57,6 +57,7 @@ public class SalesInvoiceReportDto {
     public static class LineDto {
         private UUID productId;
         private String productName;
+        private String lineName;
         private String categoryName;
         private BigDecimal quantity;
         private BigDecimal unitPrice;

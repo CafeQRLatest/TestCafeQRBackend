@@ -263,5 +263,8 @@ public class CreateOrderRequest {
 
         @Schema(description = "Line summary or operational notes")
         private String description;
+
+        @Schema(description = "Per-order display name for this line (open-price items); printed instead of the product name when enabled in print settings")
+        private String lineName;
     }
 }

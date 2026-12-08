@@ -542,6 +542,11 @@ public class PrintJobService {
         out.put("discount_amount", line.getDiscountAmount());
         out.put("isPackagedGood", line.getIsPackagedGood());
         out.put("is_packaged_good", line.getIsPackagedGood());
+        // Per-order display name (open-price items). Clients decide whether to use it per print template.
+        if (line.getLineName() != null && !line.getLineName().isBlank()) {
+            out.put("lineName", line.getLineName());
+            out.put("line_name", line.getLineName());
+        }
         // Per-item kitchen notes — shown below item name on KOT only if kind is KOT and note is not empty
         if (kind == PrintJobKind.KOT && line.getDescription() != null && !line.getDescription().trim().isEmpty()) {
             out.put("description", line.getDescription());

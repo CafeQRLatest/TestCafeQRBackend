@@ -653,6 +653,7 @@ public class OrderService {
                         .productId(baseLine.getProductId())
                         .variantId(baseLine.getVariantId())
                         .productName(baseLine.getProductName())
+                        .lineName(baseLine.getLineName())
                         .categoryName(baseLine.getCategoryName())
                         .isPackagedGood(baseLine.getIsPackagedGood())
                         .quantity(diffQty)
@@ -676,6 +677,7 @@ public class OrderService {
                         .productId(baseLine.getProductId())
                         .variantId(baseLine.getVariantId())
                         .productName(baseLine.getProductName())
+                        .lineName(baseLine.getLineName())
                         .categoryName(baseLine.getCategoryName())
                         .isPackagedGood(baseLine.getIsPackagedGood())
                         .quantity(diffQty)
@@ -1568,6 +1570,7 @@ public class OrderService {
                         .manualDiscountPercent(line.getManualDiscountPercent())
                         .allocatedOrderDiscount(line.getAllocatedOrderDiscount())
                         .description(line.getDescription())
+                        .lineName(line.getLineName())
                         .build())
                 .toList();
     }
@@ -2402,6 +2405,7 @@ public class OrderService {
                                 .taxName(line.getTaxName())
                                 .taxCode(line.getTaxCode())
                                 .description(line.getDescription())
+                                .lineName(line.getLineName())
                                 .isactive("Y")
                                 .createdAt(line.getCreatedAt())
                                 .updatedAt(line.getUpdatedAt())
@@ -2832,6 +2836,7 @@ public class OrderService {
                 copy.setProductId(oldLine.getProductId());
                 copy.setVariantId(oldLine.getVariantId());
                 copy.setProductName(oldLine.getProductName());
+                copy.setLineName(oldLine.getLineName());
                 copy.setCategoryName(oldLine.getCategoryName());
                 copy.setIsPackagedGood(oldLine.getIsPackagedGood());
                 copy.setQuantity(oldLine.getQuantity());
@@ -2879,6 +2884,7 @@ public class OrderService {
                 copy.setProductId(oldLine.getProductId());
                 copy.setVariantId(oldLine.getVariantId());
                 copy.setProductName(oldLine.getProductName());
+                copy.setLineName(oldLine.getLineName());
                 copy.setCategoryName(oldLine.getCategoryName());
                 copy.setIsPackagedGood(oldLine.getIsPackagedGood());
                 copy.setQuantity(oldLine.getQuantity());
@@ -3762,6 +3768,7 @@ public class OrderService {
                         .productId(ol.getProductId())
                         .variantId(ol.getVariantId())
                         .productName(ol.getProductName())
+                        .lineName(ol.getLineName())
                         .categoryName(ol.getCategoryName())
                         .isPackagedGood(ol.getIsPackagedGood())
                         .quantity(ol.getQuantity())

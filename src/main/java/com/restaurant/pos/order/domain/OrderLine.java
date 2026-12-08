@@ -134,6 +134,10 @@ public class OrderLine {
     @Column(name = "description", length = 500)
     private String description;
 
+    /** Optional per-order display name (open-price items). Never changes the product master. */
+    @Column(name = "line_name", length = 255)
+    private String lineName;
+
     @Builder.Default
     @JsonProperty("isActive")
     @Column(name = "isactive", length = 1)

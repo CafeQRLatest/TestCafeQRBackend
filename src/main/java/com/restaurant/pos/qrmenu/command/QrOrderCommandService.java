@@ -229,8 +229,8 @@ public class QrOrderCommandService {
             }
             Product product = productOpt.get();
             BigDecimal price = cartItem.get("price") != null ? new BigDecimal(cartItem.get("price").toString()) : product.getPrice();
-            String customName = (String) cartItem.get("name");
-            String productName = (customName != null && !customName.isBlank()) ? customName : (product.getName() != null ? product.getName() : "Item");
+            String lineName = (String) cartItem.get("name");
+            String productName = (lineName != null && !lineName.isBlank()) ? lineName : (product.getName() != null ? product.getName() : "Item");
             String categoryName = product.getCategory() != null
                     ? product.getCategory().getName()
                     : (String) cartItem.getOrDefault("category", null);
@@ -897,6 +897,7 @@ public class QrOrderCommandService {
                     .productId(ol.getProductId())
                     .variantId(ol.getVariantId())
                     .productName(ol.getProductName())
+                    .lineName(ol.getLineName())
                     .categoryName(ol.getCategoryName())
                     .isPackagedGood(ol.getIsPackagedGood())
                     .quantity(ol.getQuantity())
@@ -1034,6 +1035,7 @@ public class QrOrderCommandService {
                             .taxName(line.getTaxName())
                             .taxCode(line.getTaxCode())
                             .description(line.getDescription())
+                            .lineName(line.getLineName())
                             .isactive("Y")
                             .createdAt(line.getCreatedAt())
                             .updatedAt(line.getUpdatedAt())
@@ -1122,8 +1124,8 @@ public class QrOrderCommandService {
             Product product = productRepository.findWithCategoryById(productId).orElse(null);
             if (product == null) continue;
 
-            String customName = (String) cartItem.get("name");
-            String productName = (customName != null && !customName.isBlank()) ? customName : (product.getName() != null ? product.getName() : "Item");
+            String lineName = (String) cartItem.get("name");
+            String productName = (lineName != null && !lineName.isBlank()) ? lineName : (product.getName() != null ? product.getName() : "Item");
 
             List<ProductRecipe> activeRecipes = Collections.emptyList();
             try {
