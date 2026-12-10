@@ -3310,9 +3310,13 @@ public class OrderService {
             throw new BusinessException("A loyalty discount was applied without redeeming any points.");
         }
 
+        // A credit sale is not paid at settle/edit time: no payment row is created and it stays PENDING
+        // until the credit customer pays. Creating a 0 payment here violates chk_payments_amount_paid_positive.
+        boolean creditSale = isSaleOrder(order) && Boolean.TRUE.equals(order.getIsCredit());
+
         order.setReference(paymentMethod);
         order.setOrderStatus("COMPLETED");
-        order.setPaymentStatus("PAID");
+        order.setPaymentStatus(creditSale ? "PENDING" : "PAID");
 
         String settlementDescription = buildSettlementDescription(safeRequest, paymentMethod);
         if (!settlementDescription.isBlank()) {
@@ -3345,28 +3349,31 @@ public class OrderService {
             linkedInvoice = generatedInv;
         }
 
-        BigDecimal payable = saved.getGrandTotal();
-        BigDecimal amountPaid = safeRequest.getAmountPaid() != null
-                ? moneyValue(safeRequest.getAmountPaid())
-                : payable;
-        BigDecimal settleRoundOff = saved.getRoundOffAmount() != null ? saved.getRoundOffAmount() : BigDecimal.ZERO;
-        if (safeRequest.getAmountPaid() != null && settleRoundOff.compareTo(BigDecimal.ZERO) != 0) {
-            BigDecimal preRoundOff = payable.subtract(settleRoundOff);
-            if (amountPaid.compareTo(preRoundOff) == 0) {
-                amountPaid = payable;
+        if (!creditSale) {
+            BigDecimal payable = saved.getGrandTotal();
+            BigDecimal amountPaid = safeRequest.getAmountPaid() != null
+                    ? moneyValue(safeRequest.getAmountPaid())
+                    : payable;
+            BigDecimal settleRoundOff = saved.getRoundOffAmount() != null ? saved.getRoundOffAmount() : BigDecimal.ZERO;
+            if (safeRequest.getAmountPaid() != null && settleRoundOff.compareTo(BigDecimal.ZERO) != 0) {
+                BigDecimal preRoundOff = payable.subtract(settleRoundOff);
+                if (amountPaid.compareTo(preRoundOff) == 0) {
+                    amountPaid = payable;
+                }
             }
+
+            // Validate payment invariant: amount_paid = invoice_total + round_off_amount.
+            // The invoice total is the pre-round-off amount, so it is used as-is.
+            BigDecimal invoiceTotal = linkedInvoice != null
+                    ? moneyValue(linkedInvoice.getTotalAmount())
+                    : preRoundOffTotal(saved);
+            validatePaymentInvariant(invoiceTotal, settleRoundOff, amountPaid);
+
+            generatePayment(saved, paymentMethod, null, amountPaid, settlementDescription,
+                    safeRequest.getCashAmount(), safeRequest.getOnlineAmount(), safeRequest.getPaymentSplits(),
+                    settleRoundOff);
         }
-
-        // Validate payment invariant: amount_paid = invoice_total + round_off_amount.
-        // The invoice total is the pre-round-off amount, so it is used as-is.
-        BigDecimal invoiceTotal = linkedInvoice != null
-                ? moneyValue(linkedInvoice.getTotalAmount())
-                : preRoundOffTotal(saved);
-        validatePaymentInvariant(invoiceTotal, settleRoundOff, amountPaid);
-
-        generatePayment(saved, paymentMethod, null, amountPaid, settlementDescription,
-                safeRequest.getCashAmount(), safeRequest.getOnlineAmount(), safeRequest.getPaymentSplits(),
-                settleRoundOff);
+        // Credit sales (create/revise/settle) post COGS only; no payment row is created.
         accountingPostingService.postSaleCogs(saved);
 
         handleTableStatus(saved);
