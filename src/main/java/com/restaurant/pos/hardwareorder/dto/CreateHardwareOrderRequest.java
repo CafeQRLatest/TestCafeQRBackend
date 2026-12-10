@@ -11,5 +11,6 @@ import lombok.NoArgsConstructor;
 @AllArgsConstructor
 public class CreateHardwareOrderRequest {
     private String planId; // "STARTER", "PRO", "SOFTWARE_ONLY"
+    private String currency; // Optional: "INR" or "USD" (validated server-side)
     private CustomerDetailsDto customer;
 }

@@ -10,6 +10,7 @@ import com.restaurant.pos.client.domain.Client;
 import com.restaurant.pos.client.domain.Organization;
 import com.restaurant.pos.client.repository.ClientRepository;
 import com.restaurant.pos.client.repository.OrganizationRepository;
+import com.restaurant.pos.common.context.CountryDefaultsRegistry;
 import com.restaurant.pos.common.exception.BusinessException;
 import com.restaurant.pos.hardwareorder.domain.HardwareOrder;
 import com.restaurant.pos.hardwareorder.dto.CreateHardwareOrderRequest;
@@ -18,6 +19,8 @@ import com.restaurant.pos.hardwareorder.dto.VerifyHardwareOrderRequest;
 import com.restaurant.pos.hardwareorder.repository.HardwareOrderRepository;
 import com.restaurant.pos.payment.dto.RazorpayOrderResponse;
 import com.restaurant.pos.payment.service.RazorpayService;
+import com.restaurant.pos.product.service.DefaultUomService;
+import com.restaurant.pos.purchasing.service.DefaultCurrencyService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -26,14 +29,18 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class HardwareOrderService {
+
+    private static final Set<String> SUPPORTED_CHECKOUT_CURRENCIES = Set.of("INR", "USD");
 
     private final HardwareOrderRepository hardwareOrderRepository;
     private final RazorpayService razorpayService;
@@ -43,70 +50,91 @@ public class HardwareOrderService {
     private final OrganizationRepository organizationRepository;
     private final RoleRepository roleRepository;
     private final AuthService authService;
+    private final DefaultUomService defaultUomService;
+    private final DefaultCurrencyService defaultCurrencyService;
     private final PasswordEncoder passwordEncoder;
 
+    private record PlanSpec(String planName, long inrPaise, long usdCents) {
+        long amountFor(String currency) {
+            return "USD".equals(currency) ? usdCents : inrPaise;
+        }
+    }
+
     public Map<String, Object> createPayment(CreateHardwareOrderRequest request) {
-        if (request == null || request.getPlanId() == null || request.getPlanId().isBlank()) {
+        if (request == null || isBlank(request.getPlanId())) {
             throw new BusinessException("Plan selection is required");
         }
 
         CustomerDetailsDto customer = request.getCustomer();
-        if (customer == null || customer.getName() == null || customer.getPhone() == null) {
-            throw new BusinessException("Customer name and contact details are required");
+        if (customer == null || isBlank(customer.getName()) || isBlank(customer.getPhone()) || isBlank(customer.getEmail())) {
+            throw new BusinessException("Customer name, phone number, and email are required");
         }
 
-        String planId = request.getPlanId().trim().toUpperCase();
-        long amountPaise;
-        String planName;
+        CountryDefaultsRegistry.CountryDefaults countryDefaults = CountryDefaultsRegistry.resolve(customer.getCountry());
+        String resolvedCountry = countryDefaults.isoCode();
+        String checkoutCurrency = resolveCheckoutCurrency(request.getCurrency(), resolvedCountry);
 
-        switch (planId) {
-            case "STARTER" -> {
-                amountPaise = 499900L; // Rs 4,999
-                planName = "Starter Kit (2-inch Bluetooth Printer + 1 Year POS)";
-            }
-            case "PRO" -> {
-                amountPaise = 799900L; // Rs 7,999
-                planName = "Pro Kit (3-inch Bluetooth Printer + 1 Year POS)";
-            }
-            case "SOFTWARE_ONLY" -> {
-                amountPaise = 249900L; // Rs 2,499
-                planName = "CafeQR POS Software Only (1 Year)";
-            }
-            default -> throw new BusinessException("Invalid plan selected: " + planId);
-        }
+        String planId = request.getPlanId().trim().toUpperCase(Locale.ROOT);
+        PlanSpec planSpec = resolvePlanSpec(planId);
+        long amountMinorUnits = planSpec.amountFor(checkoutCurrency);
+        String planName = planSpec.planName();
+
+        String normalizedDialCode = resolveDialCode(customer.getDialCode(), countryDefaults);
+        String normalizedPhone = normalizeE164Phone(customer.getPhone(), normalizedDialCode, countryDefaults);
+        String resolvedTimezone = CountryDefaultsRegistry.resolveTimezone(customer.getTimezone(), resolvedCountry);
+        String resolvedPosType = !isBlank(customer.getPosType())
+                ? customer.getPosType().trim().toUpperCase(Locale.ROOT)
+                : "RESTAURANT";
+        String resolvedBusinessName = !isBlank(customer.getBusinessName())
+                ? customer.getBusinessName().trim()
+                : null;
+        String normalizedEmail = customer.getEmail().trim().toLowerCase(Locale.ROOT);
 
         String receipt = "hwo_" + System.currentTimeMillis();
         Map<String, Object> notes = new LinkedHashMap<>();
         notes.put("type", "hardware_bundle_order");
         notes.put("plan_id", planId);
-        notes.put("customer_name", safe(customer.getName()));
-        notes.put("customer_phone", safe(customer.getPhone()));
-        notes.put("customer_email", safe(customer.getEmail()));
+        notes.put("country", resolvedCountry);
+        notes.put("timezone", resolvedTimezone);
+        notes.put("checkout_currency", checkoutCurrency);
+        notes.put("local_currency", countryDefaults.currencyCode());
+        notes.put("business_name", safe(resolvedBusinessName));
+        notes.put("pos_type", resolvedPosType);
+        notes.put("customer_name", customer.getName().trim());
+        notes.put("customer_phone", normalizedPhone);
+        notes.put("customer_email", normalizedEmail);
         notes.put("city", safe(customer.getCity()));
         notes.put("pincode", safe(customer.getPincode()));
 
-        RazorpayOrderResponse order = razorpayService.createOrder(amountPaise, "INR", receipt, notes);
+        RazorpayOrderResponse order = razorpayService.createOrder(amountMinorUnits, checkoutCurrency, receipt, notes);
 
         // Pre-save order entity in PENDING status
         HardwareOrder hwOrder = HardwareOrder.builder()
                 .planId(planId)
                 .planName(planName)
-                .customerName(customer.getName())
-                .customerPhone(customer.getPhone())
-                .customerEmail(customer.getEmail())
-                .addressLine1(customer.getAddressLine1())
-                .area(customer.getArea())
-                .city(customer.getCity())
-                .state(customer.getState())
-                .pincode(customer.getPincode())
+                .customerName(customer.getName().trim())
+                .customerPhone(normalizedPhone)
+                .customerEmail(normalizedEmail)
+                .businessName(resolvedBusinessName)
+                .posType(resolvedPosType)
+                .country(resolvedCountry)
+                .dialCode(normalizedDialCode)
+                .timezone(resolvedTimezone)
+                .localCurrencyCode(countryDefaults.currencyCode())
+                .addressLine1(trimOrNull(customer.getAddressLine1()))
+                .area(trimOrNull(customer.getArea()))
+                .city(trimOrNull(customer.getCity()))
+                .state(trimOrNull(customer.getState()))
+                .pincode(trimOrNull(customer.getPincode()))
                 .razorpayOrderId(order.getOrderId())
-                .amountPaise(amountPaise)
+                .amountPaise(amountMinorUnits)
                 .currency(order.getCurrency())
                 .status("PENDING")
                 .build();
 
         hardwareOrderRepository.save(hwOrder);
-        log.info("Created pending hardware order {} for {} ({})", order.getOrderId(), customer.getName(), planName);
+        log.info("Created pending hardware order {} for {} ({}, country={}, currency={})",
+                order.getOrderId(), customer.getName(), planName, resolvedCountry, checkoutCurrency);
 
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("orderId", order.getOrderId());
@@ -114,12 +142,13 @@ public class HardwareOrderService {
         response.put("amount", order.getAmount());
         response.put("currency", order.getCurrency());
         response.put("planName", planName);
+        response.put("country", resolvedCountry);
         return response;
     }
 
     @Transactional
     public Map<String, Object> verifyPayment(VerifyHardwareOrderRequest request) {
-        if (request == null || request.getRazorpayOrderId() == null || request.getRazorpayPaymentId() == null) {
+        if (request == null || isBlank(request.getRazorpayOrderId()) || isBlank(request.getRazorpayPaymentId())) {
             throw new BusinessException("Missing payment verification details");
         }
 
@@ -134,60 +163,124 @@ public class HardwareOrderService {
             throw new BusinessException("Invalid payment signature");
         }
 
-        Optional<HardwareOrder> existingOpt = hardwareOrderRepository.findByRazorpayOrderId(request.getRazorpayOrderId());
-        HardwareOrder order;
+        return finalizePaidOrder(request.getRazorpayOrderId().trim(), request.getRazorpayPaymentId().trim(), request);
+    }
 
-        if (existingOpt.isPresent()) {
-            order = existingOpt.get();
-            order.setRazorpayPaymentId(request.getRazorpayPaymentId());
-            order.setStatus("PAID");
-        } else {
-            // Fallback: create record if pre-save was missing
-            CustomerDetailsDto c = request.getCustomer() != null ? request.getCustomer() : new CustomerDetailsDto();
-            order = HardwareOrder.builder()
-                    .planId(request.getPlanId() != null ? request.getPlanId() : "PRO")
-                    .planName(request.getPlanId() != null ? request.getPlanId() : "CafeQR POS Kit")
-                    .customerName(safe(c.getName()))
-                    .customerPhone(safe(c.getPhone()))
-                    .customerEmail(safe(c.getEmail()))
-                    .addressLine1(safe(c.getAddressLine1()))
-                    .area(safe(c.getArea()))
-                    .city(safe(c.getCity()))
-                    .state(safe(c.getState()))
-                    .pincode(safe(c.getPincode()))
-                    .razorpayOrderId(request.getRazorpayOrderId())
-                    .razorpayPaymentId(request.getRazorpayPaymentId())
-                    .amountPaise(0L)
-                    .status("PAID")
-                    .build();
+    @Transactional
+    public void handleWebhookCapture(String razorpayOrderId, String razorpayPaymentId, long amountMinorUnits, String currency) {
+        if (isBlank(razorpayOrderId) || isBlank(razorpayPaymentId)) {
+            return;
         }
+        finalizePaidOrder(razorpayOrderId.trim(), razorpayPaymentId.trim(), null);
+    }
 
-        HardwareOrder savedOrder = hardwareOrderRepository.save(order);
-        log.info("Hardware order {} successfully verified and marked PAID", savedOrder.getRazorpayOrderId());
-
-        // Automatically provision or extend the user's POS profile in database
-        provisionOrActivateAccount(savedOrder);
-
-        // Send notification email asynchronously to admin
-        notifyAdminOfNewOrder(savedOrder);
+    @Transactional(readOnly = true)
+    public Map<String, Object> getOrderStatus(String razorpayOrderId) {
+        if (isBlank(razorpayOrderId)) {
+            throw new BusinessException("Order ID is required");
+        }
+        HardwareOrder order = hardwareOrderRepository.findByRazorpayOrderId(razorpayOrderId.trim())
+                .orElseThrow(() -> new BusinessException("Order not found"));
 
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("orderId", savedOrder.getRazorpayOrderId());
-        result.put("paymentId", savedOrder.getRazorpayPaymentId());
-        result.put("status", "PAID");
-        result.put("planName", savedOrder.getPlanName());
-        result.put("email", savedOrder.getCustomerEmail());
+        result.put("orderId", order.getRazorpayOrderId());
+        result.put("status", order.getStatus());
+        result.put("provisioned", "PAID".equalsIgnoreCase(order.getStatus()) && order.getProvisionedClientId() != null);
+        result.put("planId", order.getPlanId());
+        result.put("planName", order.getPlanName());
+        result.put("currency", order.getCurrency());
+        if ("PAID".equalsIgnoreCase(order.getStatus())) {
+            result.put("paymentId", order.getRazorpayPaymentId());
+        }
         return result;
     }
 
-    private void provisionOrActivateAccount(HardwareOrder order) {
-        String email = order.getCustomerEmail() != null ? order.getCustomerEmail().trim().toLowerCase() : null;
-        if (email == null || email.isBlank()) {
+    private Map<String, Object> finalizePaidOrder(
+            String razorpayOrderId,
+            String razorpayPaymentId,
+            VerifyHardwareOrderRequest fallbackRequest) {
+
+        Optional<HardwareOrder> existingByOrderOpt = hardwareOrderRepository.findByRazorpayOrderIdForUpdate(razorpayOrderId);
+        Optional<HardwareOrder> existingByPaymentOpt = hardwareOrderRepository.findByRazorpayPaymentId(razorpayPaymentId);
+
+        if (existingByPaymentOpt.isPresent() && "PAID".equalsIgnoreCase(existingByPaymentOpt.get().getStatus())) {
+            log.info("Order {} payment {} already processed cleanly; skipping duplicate provisioning",
+                    razorpayOrderId, razorpayPaymentId);
+            return toPaymentResult(existingByPaymentOpt.get());
+        }
+
+        HardwareOrder order;
+        if (existingByOrderOpt.isPresent()) {
+            order = existingByOrderOpt.get();
+            if ("PAID".equalsIgnoreCase(order.getStatus())) {
+                log.info("Order {} already marked PAID; returning idempotent success", razorpayOrderId);
+                return toPaymentResult(order);
+            }
+            order.setRazorpayPaymentId(razorpayPaymentId);
+            order.setStatus("PAID");
+        } else if (fallbackRequest != null) {
+            CustomerDetailsDto c = fallbackRequest.getCustomer() != null ? fallbackRequest.getCustomer() : new CustomerDetailsDto();
+            CountryDefaultsRegistry.CountryDefaults defaults = CountryDefaultsRegistry.resolve(c.getCountry());
+            String dial = resolveDialCode(c.getDialCode(), defaults);
+            String phone = isBlank(c.getPhone()) ? "" : normalizeE164Phone(c.getPhone(), dial, defaults);
+            String planId = !isBlank(fallbackRequest.getPlanId()) ? fallbackRequest.getPlanId().trim().toUpperCase(Locale.ROOT) : "PRO";
+            PlanSpec spec = resolvePlanSpec(planId);
+            String fallbackCurrency = CountryDefaultsRegistry.isIndia(defaults.isoCode()) ? "INR" : "USD";
+
+            order = HardwareOrder.builder()
+                    .planId(planId)
+                    .planName(spec.planName())
+                    .customerName(safe(c.getName()).trim())
+                    .customerPhone(phone)
+                    .customerEmail(safe(c.getEmail()).trim().toLowerCase(Locale.ROOT))
+                    .businessName(trimOrNull(c.getBusinessName()))
+                    .posType(!isBlank(c.getPosType()) ? c.getPosType().trim().toUpperCase(Locale.ROOT) : "RESTAURANT")
+                    .country(defaults.isoCode())
+                    .dialCode(dial)
+                    .timezone(CountryDefaultsRegistry.resolveTimezone(c.getTimezone(), defaults.isoCode()))
+                    .localCurrencyCode(defaults.currencyCode())
+                    .addressLine1(trimOrNull(c.getAddressLine1()))
+                    .area(trimOrNull(c.getArea()))
+                    .city(trimOrNull(c.getCity()))
+                    .state(trimOrNull(c.getState()))
+                    .pincode(trimOrNull(c.getPincode()))
+                    .razorpayOrderId(razorpayOrderId)
+                    .razorpayPaymentId(razorpayPaymentId)
+                    .amountPaise(spec.amountFor(fallbackCurrency))
+                    .currency(fallbackCurrency)
+                    .status("PAID")
+                    .build();
+        } else {
+            log.warn("Webhook capture received for unknown hardware order {} (paymentId={})", razorpayOrderId, razorpayPaymentId);
+            return Map.of();
+        }
+
+        UUID provisionedClientId = provisionOrActivateAccount(order);
+        if (provisionedClientId != null) {
+            order.setProvisionedClientId(provisionedClientId);
+            order.setProvisionedAt(LocalDateTime.now());
+        }
+
+        HardwareOrder savedOrder = hardwareOrderRepository.save(order);
+        log.info("Hardware order {} successfully verified and marked PAID (clientId={})",
+                savedOrder.getRazorpayOrderId(), provisionedClientId);
+
+        notifyAdminOfNewOrder(savedOrder);
+        return toPaymentResult(savedOrder);
+    }
+
+    private UUID provisionOrActivateAccount(HardwareOrder order) {
+        String email = order.getCustomerEmail() != null ? order.getCustomerEmail().trim().toLowerCase(Locale.ROOT) : null;
+        if (isBlank(email)) {
             log.warn("Cannot provision account for order {} - missing customer email", order.getRazorpayOrderId());
-            return;
+            return null;
         }
 
         LocalDateTime oneYearLater = LocalDateTime.now().plusYears(1);
+        CountryDefaultsRegistry.CountryDefaults countryDefaults = CountryDefaultsRegistry.resolve(order.getCountry());
+        String resolvedCountry = countryDefaults.isoCode();
+        String resolvedTimezone = CountryDefaultsRegistry.resolveTimezone(order.getTimezone(), resolvedCountry);
+        String resolvedPosType = !isBlank(order.getPosType()) ? order.getPosType().trim().toUpperCase(Locale.ROOT) : "RESTAURANT";
 
         Optional<User> existingUserOpt = userRepository.findByEmail(email);
         if (existingUserOpt.isPresent()) {
@@ -221,19 +314,27 @@ public class HardwareOrderService {
             userRepository.save(user);
 
             emailService.sendWelcomeCredentialsEmail(email, order.getCustomerName(), order.getPlanName(), "[Your Existing Account Password]");
+            return user.getClientId();
         } else {
-            log.info("Provisioning brand new tenant & user profile for partner: {}", email);
+            log.info("Provisioning brand new tenant & user profile for partner: {} (country={}, timezone={}, currency={})",
+                    email, resolvedCountry, resolvedTimezone, countryDefaults.currencyCode());
 
             // 1. Create Tenant (Client)
-            String clientName = order.getCustomerName() != null && !order.getCustomerName().isBlank()
-                    ? order.getCustomerName() + "'s Restaurant"
-                    : "Cafe QR Tenant";
+            String clientName = !isBlank(order.getBusinessName())
+                    ? order.getBusinessName().trim()
+                    : (!isBlank(order.getCustomerName()) ? order.getCustomerName().trim() + "'s Restaurant" : "Cafe QR Tenant");
 
             Client client = Client.builder()
                     .name(clientName)
+                    .ownerName(trimOrNull(order.getCustomerName()))
                     .email(email)
-                    .country("IN")
-                    .posType("RESTAURANT")
+                    .phone(trimOrNull(order.getCustomerPhone()))
+                    .address(buildAddressSummary(order))
+                    .pinCode(trimOrNull(order.getPincode()))
+                    .country(resolvedCountry)
+                    .timezone(resolvedTimezone)
+                    .currency(countryDefaults.currencyCode())
+                    .posType(resolvedPosType)
                     .subscriptionStatus("ACTIVE")
                     .subscriptionExpiryDate(oneYearLater)
                     .isactive("Y")
@@ -242,19 +343,27 @@ public class HardwareOrderService {
             client = clientRepository.save(client);
             UUID clientId = client.getId();
 
+            defaultUomService.ensureDefaultUom(clientId);
+
             // 2. Create Default Outlet / Org
             Organization defaultOrg = Organization.builder()
                     .name("Main Outlet")
                     .client(client)
                     .clientId(clientId)
                     .branchCode("HQ")
-                    .timezone("Asia/Kolkata")
+                    .phone(trimOrNull(order.getCustomerPhone()))
+                    .address(buildAddressSummary(order))
+                    .pinCode(trimOrNull(order.getPincode()))
+                    .timezone(resolvedTimezone)
+                    .posType(resolvedPosType)
                     .subscriptionStatus("ACTIVE")
                     .subscriptionExpiryDate(oneYearLater)
                     .isactive("Y")
                     .build();
             defaultOrg.setCreatedBy("ONLINE_CHECKOUT");
             defaultOrg = organizationRepository.save(defaultOrg);
+
+            defaultCurrencyService.ensureDefaultCurrency(clientId, defaultOrg.getId(), resolvedCountry);
 
             // 3. Seed Tenant Roles
             authService.seedTenantRoles(clientId, "ONLINE_CHECKOUT");
@@ -288,55 +397,167 @@ public class HardwareOrderService {
 
             // Send credentials email
             emailService.sendWelcomeCredentialsEmail(email, order.getCustomerName(), order.getPlanName(), rawPassword);
+            return clientId;
         }
     }
 
     private void notifyAdminOfNewOrder(HardwareOrder order) {
         try {
             String adminEmail = "pnriyas50@gmail.com";
+            String formattedAmount = formatOrderAmount(order.getAmountPaise(), order.getCurrency());
             String subject = "🎉 New CafeQR Order: " + order.getPlanName() + " - " + order.getCustomerName();
             String body = String.format("""
                     NEW HARDWARE & SOFTWARE ORDER RECEIVED!
                     ---------------------------------------
                     Plan: %s
-                    Amount: Rs %d
+                    Amount: %s
                     Payment ID: %s
                     Order ID: %s
-                    
+                    Country / Timezone / Local Currency: %s / %s / %s
+
                     CUSTOMER DETAILS:
                     Name: %s
+                    Business: %s (%s)
                     Phone: %s
                     Email: %s
-                    
+
                     SHIPPING ADDRESS:
                     %s
                     %s
-                    %s, %s - %s
-                    
+                    %s, %s - %s (%s)
+
                     Date: %s
                     ---------------------------------------
-                    Please prepare the printer shipment and reach out to the customer for onboarding.
+                    Please prepare any hardware shipment and reach out to the customer if needed.
                     """,
                     order.getPlanName(),
-                    order.getAmountPaise() / 100,
-                    order.getRazorpayPaymentId(),
+                    formattedAmount,
+                    safe(order.getRazorpayPaymentId()),
                     order.getRazorpayOrderId(),
-                    order.getCustomerName(),
-                    order.getCustomerPhone(),
-                    order.getCustomerEmail(),
+                    safe(order.getCountry()),
+                    safe(order.getTimezone()),
+                    safe(order.getLocalCurrencyCode()),
+                    safe(order.getCustomerName()),
+                    !isBlank(order.getBusinessName()) ? order.getBusinessName() : "N/A",
+                    safe(order.getPosType()),
+                    safe(order.getCustomerPhone()),
+                    safe(order.getCustomerEmail()),
                     safe(order.getAddressLine1()),
                     safe(order.getArea()),
                     safe(order.getCity()),
                     safe(order.getState()),
                     safe(order.getPincode()),
+                    safe(order.getCountry()),
                     order.getCreatedAt() != null ? order.getCreatedAt().toString() : "Now"
             );
 
             log.info("Order Notification Email for {}:\n{}", adminEmail, body);
-            // EmailService's sendPlainTextEmail can be invoked if needed or logged directly
+            emailService.sendAdminOrderNotification(adminEmail, subject, body);
         } catch (Exception e) {
             log.warn("Could not dispatch admin order notification email: {}", e.getMessage());
         }
+    }
+
+    private PlanSpec resolvePlanSpec(String planId) {
+        return switch (planId) {
+            case "STARTER" -> new PlanSpec("Starter Kit (2-inch Bluetooth Printer + 1 Year POS)", 499900L, 5900L);
+            case "PRO" -> new PlanSpec("Pro Kit (3-inch Bluetooth Printer + 1 Year POS)", 799900L, 9500L);
+            case "SOFTWARE_ONLY" -> new PlanSpec("CafeQR POS Software Only (1 Year)", 249900L, 3200L);
+            default -> throw new BusinessException("Invalid plan selected: " + planId);
+        };
+    }
+
+    private String resolveCheckoutCurrency(String requestedCurrency, String resolvedCountry) {
+        boolean india = CountryDefaultsRegistry.isIndia(resolvedCountry);
+        if (isBlank(requestedCurrency)) {
+            return india ? "INR" : "USD";
+        }
+        String upper = requestedCurrency.trim().toUpperCase(Locale.ROOT);
+        if (!SUPPORTED_CHECKOUT_CURRENCIES.contains(upper)) {
+            throw new BusinessException("Unsupported payment currency: " + requestedCurrency);
+        }
+        if (india) {
+            return "INR";
+        }
+        return upper;
+    }
+
+    private String resolveDialCode(String rawDialCode, CountryDefaultsRegistry.CountryDefaults defaults) {
+        if (!isBlank(rawDialCode)) {
+            String digits = rawDialCode.replaceAll("[^0-9]", "");
+            if (!digits.isEmpty()) {
+                return "+" + digits;
+            }
+        }
+        return defaults.dialCode();
+    }
+
+    static String normalizeE164Phone(String rawPhone, String dialCode, CountryDefaultsRegistry.CountryDefaults defaults) {
+        if (rawPhone == null || rawPhone.isBlank()) {
+            throw new BusinessException("Phone number is required");
+        }
+        String trimmed = rawPhone.trim();
+        String digits = trimmed.replaceAll("[^0-9]", "");
+        if (digits.length() < 7 || digits.length() > 15) {
+            throw new BusinessException("Enter a valid phone number with 7 to 15 digits");
+        }
+        if (trimmed.startsWith("+")) {
+            return "+" + digits;
+        }
+
+        String dialDigits = dialCode != null ? dialCode.replaceAll("[^0-9]", "") : "";
+        boolean isIndiaDefault = CountryDefaultsRegistry.INDIA.isoCode().equalsIgnoreCase(defaults.isoCode());
+        boolean alreadyHasDial = !dialDigits.isEmpty()
+                && digits.startsWith(dialDigits)
+                && (digits.length() - dialDigits.length() >= 7)
+                && !(isIndiaDefault && digits.length() == 10);
+
+        String combinedDigits = (alreadyHasDial || dialDigits.isEmpty()) ? digits : (dialDigits + digits);
+        if (combinedDigits.length() > 15) {
+            throw new BusinessException("Enter a valid phone number");
+        }
+        return "+" + combinedDigits;
+    }
+
+    private Map<String, Object> toPaymentResult(HardwareOrder savedOrder) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("orderId", savedOrder.getRazorpayOrderId());
+        result.put("paymentId", savedOrder.getRazorpayPaymentId());
+        result.put("status", savedOrder.getStatus());
+        result.put("planName", savedOrder.getPlanName());
+        result.put("currency", savedOrder.getCurrency());
+        result.put("country", savedOrder.getCountry());
+        result.put("email", savedOrder.getCustomerEmail());
+        return result;
+    }
+
+    private String formatOrderAmount(long amountMinorUnits, String currency) {
+        String curr = !isBlank(currency) ? currency.trim().toUpperCase(Locale.ROOT) : "INR";
+        if ("USD".equals(curr)) {
+            return String.format(Locale.US, "$%.2f USD", amountMinorUnits / 100.0);
+        }
+        return String.format(Locale.US, "Rs %.2f %s", amountMinorUnits / 100.0, curr);
+    }
+
+    private String buildAddressSummary(HardwareOrder order) {
+        StringBuilder sb = new StringBuilder();
+        for (String part : new String[]{order.getAddressLine1(), order.getArea(), order.getCity(), order.getState(), order.getPincode(), order.getCountry()}) {
+            if (!isBlank(part)) {
+                if (!sb.isEmpty()) {
+                    sb.append(", ");
+                }
+                sb.append(part.trim());
+            }
+        }
+        return sb.isEmpty() ? null : sb.toString();
+    }
+
+    private String trimOrNull(String value) {
+        return (value == null || value.isBlank()) ? null : value.trim();
+    }
+
+    private boolean isBlank(String value) {
+        return value == null || value.isBlank();
     }
 
     private String safe(String s) {

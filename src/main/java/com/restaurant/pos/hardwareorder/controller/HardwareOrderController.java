@@ -29,4 +29,10 @@ public class HardwareOrderController {
             @RequestBody VerifyHardwareOrderRequest request) {
         return ResponseEntity.ok(ApiResponse.success(hardwareOrderService.verifyPayment(request)));
     }
+
+    @GetMapping("/status/{razorpayOrderId}")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> getOrderStatus(
+            @PathVariable String razorpayOrderId) {
+        return ResponseEntity.ok(ApiResponse.success(hardwareOrderService.getOrderStatus(razorpayOrderId)));
+    }
 }
