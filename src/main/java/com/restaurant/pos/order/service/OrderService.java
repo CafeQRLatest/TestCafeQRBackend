@@ -42,6 +42,7 @@ import com.restaurant.pos.order.dto.CalculationResult;
 import com.restaurant.pos.order.dto.OrderLineSummaryDto;
 import com.restaurant.pos.order.dto.OrderAddTableRequest;
 import com.restaurant.pos.order.dto.OrderDtoMapper;
+import com.restaurant.pos.order.dto.OrderChangeTypeRequest;
 import com.restaurant.pos.order.dto.OrderMoveTableRequest;
 import com.restaurant.pos.order.dto.OrderSettleRequest;
 import com.restaurant.pos.order.dto.OrderSummaryDto;
@@ -149,6 +150,9 @@ public class OrderService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private WhatsAppService whatsAppService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ChannelAvailabilityGuard channelAvailabilityGuard;
 
     /**
      * Per-thread user display name cache. Each request thread gets its own map so
@@ -3578,6 +3582,81 @@ public class OrderService {
         findTenantTableForOrder(targetTable.getId(), saved.getOrgId())
                 .ifPresent(table -> orderTableService.replacePrimary(saved, table));
         handleTableStatus(saved);
+        publishOrderStatusUpdate(saved);
+        return hydrateOrder(saved);
+    }
+
+    /**
+     * Changes the order type of an open sale order between DINE_IN, TAKEAWAY and DELIVERY.
+     * Leaving DINE_IN frees every table on the order; entering DINE_IN needs an available table.
+     */
+    @Transactional
+    public Order changeOrderType(UUID id, OrderChangeTypeRequest request) {
+        String target = request == null || request.getFulfillmentType() == null
+                ? "" : request.getFulfillmentType().trim().toUpperCase();
+        if (!List.of("DINE_IN", "TAKEAWAY", "DELIVERY").contains(target)) {
+            throw new IllegalArgumentException("Order type must be DINE_IN, TAKEAWAY or DELIVERY");
+        }
+
+        Order order = getOrder(id);
+        ensureOrderCanChange(order, "change the order type of");
+        if (!isSaleOrder(order)) {
+            throw new BusinessException("Only sale orders have an order type.");
+        }
+
+        String current = order.getFulfillmentType() == null || order.getFulfillmentType().isBlank()
+                ? "DINE_IN" : order.getFulfillmentType().trim().toUpperCase();
+        if (current.equals(target)) {
+            throw new BusinessException("Order is already " + target.replace('_', ' ').toLowerCase() + ".");
+        }
+
+        // Items hidden on the new channel must not silently move over to it.
+        if (channelAvailabilityGuard != null) {
+            channelAvailabilityGuard.assertLinesAllowed(order.getLines(),
+                    ChannelAvailabilityGuard.resolvePosChannel(target, null));
+        }
+
+        UUID oldTableId = order.getTableId();
+        if ("DINE_IN".equals(target)) {
+            if (request.getTableId() == null) {
+                throw new IllegalArgumentException("Table is required for dine-in");
+            }
+            RestaurantTable table = getTenantTable(request.getTableId());
+            TableStatusRules.ensureTableAvailableForOrder(table);
+            order.setTableId(table.getId());
+            order.setTableNumber(table.getTableNumber());
+            order.setFulfillmentType(target);
+            Order saved = orderRepository.save(order);
+            findTenantTableForOrder(table.getId(), saved.getOrgId())
+                    .ifPresent(t -> orderTableService.replacePrimary(saved, t));
+            handleTableStatus(saved);
+            publishOrderStatusUpdate(saved);
+            return hydrateOrder(saved);
+        }
+
+        // TAKEAWAY / DELIVERY: free the table(s), then drop them from the order.
+        orderTableService.releaseAll(order);
+        if (oldTableId != null) {
+            setTableStatus(oldTableId, "AVAILABLE", order.getOrgId());
+        }
+        order.setTableId(null);
+        order.setTableNumber(null);
+        order.setFulfillmentType(target);
+
+        if ("DELIVERY".equals(target)) {
+            if (request.getCustomerName() != null && !request.getCustomerName().isBlank()) {
+                order.setCustomerName(request.getCustomerName().trim());
+            }
+            if (request.getCustomerPhone() != null && !request.getCustomerPhone().isBlank()) {
+                order.setCustomerPhone(request.getCustomerPhone().trim());
+            }
+            if (request.getDeliveryAddress() != null && !request.getDeliveryAddress().isBlank()) {
+                order.setDescription(appendDescription(order.getDescription(),
+                        "Delivery address: " + request.getDeliveryAddress().trim()));
+            }
+        }
+
+        Order saved = orderRepository.save(order);
         publishOrderStatusUpdate(saved);
         return hydrateOrder(saved);
     }

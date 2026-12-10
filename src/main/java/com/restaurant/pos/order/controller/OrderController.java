@@ -16,6 +16,7 @@ import com.restaurant.pos.order.dto.OrderCancelRequest;
 import com.restaurant.pos.order.dto.OrderCreditCompletionRequest;
 import com.restaurant.pos.order.dto.OrderAddTableRequest;
 import com.restaurant.pos.order.dto.OrderMergeRequest;
+import com.restaurant.pos.order.dto.OrderChangeTypeRequest;
 import com.restaurant.pos.order.dto.OrderMoveTableRequest;
 import com.restaurant.pos.order.dto.OrderPrintOptionsRequest;
 import com.restaurant.pos.order.dto.OrderSearchCriteria;
@@ -483,6 +484,17 @@ public class OrderController {
             @Parameter(description = "Target table details", required = true) @Valid @RequestBody OrderMoveTableRequest request) {
         log.info("Moving table | orderId={} | toTable={}", id, request.getTableId());
         Order savedEntity = orderService.moveTable(id, request);
+        return ResponseEntity.ok(ApiResponse.success(orderDtoMapper.toResponseDto(savedEntity)));
+    }
+
+    @PostMapping("/{id}/change-order-type")
+    @PreAuthorize("hasAnyRole('SUPER_ADMIN', 'ADMIN', 'MANAGER', 'STAFF') or hasAuthority('ORDER_WRITE')")
+    @Operation(summary = "Change order type", description = "Changes an open sale order between DINE_IN, TAKEAWAY and DELIVERY. Dine-in needs an available table; leaving dine-in frees the table(s).")
+    public ResponseEntity<ApiResponse<OrderResponseDto>> changeOrderType(
+            @Parameter(description = "UUID of the order", required = true) @PathVariable UUID id,
+            @Parameter(description = "Target order type details", required = true) @RequestBody OrderChangeTypeRequest request) {
+        log.info("Changing order type | orderId={} | to={}", id, request.getFulfillmentType());
+        Order savedEntity = orderService.changeOrderType(id, request);
         return ResponseEntity.ok(ApiResponse.success(orderDtoMapper.toResponseDto(savedEntity)));
     }
 
