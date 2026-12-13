@@ -330,6 +330,64 @@ public class OrderService {
         }
     }
 
+    /**
+     * Settle requests carry the discount as a customer-visible (face) total, e.g. 10.50 for a 10.00 pre-tax
+     * discount on a 5% EXCLUSIVE line. An AMOUNT order discount is stored in the calculation engine's discount
+     * basis (pre-tax for EXCLUSIVE lines, face for INCLUSIVE/NONE lines), so the face total is converted back
+     * before recalculating; otherwise 10.50 would be taken off the pre-tax price and the invoice would come out
+     * lower than the amount the customer was asked to pay.
+     */
+    private void applyRequestedFaceDiscount(Order order, BigDecimal requestedFaceTotal) {
+        String storedType = order.getOrderDiscountType();
+        BigDecimal storedValue = order.getOrderDiscountValue();
+
+        order.setOrderDiscountValue(BigDecimal.ZERO);
+        recalculateOrderTotals(order);
+        BigDecimal lineDiscountSum = order.getTotalDiscountAmount() != null ? order.getTotalDiscountAmount()
+                : BigDecimal.ZERO;
+        BigDecimal requested = moneyValue(requestedFaceTotal);
+
+        // An AMOUNT order discount already on the order (sent by the POS ahead of settlement) that reproduces the
+        // requested total is kept exactly as entered, which avoids any rounding drift from converting.
+        if (storedValue != null && storedValue.signum() > 0 && "AMOUNT".equalsIgnoreCase(storedType)) {
+            order.setOrderDiscountType("AMOUNT");
+            order.setOrderDiscountValue(storedValue);
+            recalculateOrderTotals(order);
+            BigDecimal current = order.getTotalDiscountAmount() != null ? order.getTotalDiscountAmount()
+                    : BigDecimal.ZERO;
+            if (current.subtract(requested).abs().compareTo(new BigDecimal("0.005")) <= 0) {
+                order.setDiscountSource(com.restaurant.pos.order.domain.DiscountSource.MANUAL);
+                return;
+            }
+            order.setOrderDiscountValue(BigDecimal.ZERO);
+            recalculateOrderTotals(order);
+        }
+
+        BigDecimal orderFace = requested.subtract(lineDiscountSum).max(BigDecimal.ZERO);
+
+        // face = value × (Σ face after line discount) / (Σ discount basis)  →  value = face × basis / Σ face
+        BigDecimal basisSum = BigDecimal.ZERO;
+        BigDecimal faceSum = BigDecimal.ZERO;
+        if (order.getLines() != null) {
+            for (OrderLine l : order.getLines()) {
+                if (!"Y".equalsIgnoreCase(l.getIsactive())) continue;
+                BigDecimal lineTotal = l.getLineTotal() != null ? l.getLineTotal() : BigDecimal.ZERO;
+                if (lineTotal.signum() <= 0) continue;
+                boolean preTax = l.getTaxType() == com.restaurant.pos.order.domain.TaxType.EXCLUSIVE
+                        && l.getTaxRate() != null && l.getTaxRate().signum() > 0;
+                faceSum = faceSum.add(lineTotal);
+                basisSum = basisSum.add(preTax && l.getTaxableAmount() != null ? l.getTaxableAmount() : lineTotal);
+            }
+        }
+        BigDecimal orderDiscountValue = faceSum.signum() > 0
+                ? orderFace.multiply(basisSum).divide(faceSum, moneyScale(order), RoundingMode.HALF_UP)
+                : orderFace;
+
+        order.setOrderDiscountType("AMOUNT");
+        order.setOrderDiscountValue(orderDiscountValue);
+        order.setDiscountSource(com.restaurant.pos.order.domain.DiscountSource.MANUAL);
+    }
+
     private String resolveLineDiscountType(OrderLine line) {
         if (line.getManualDiscountPercent() != null
                 && line.getManualDiscountPercent().compareTo(BigDecimal.ZERO) > 0) {
@@ -2675,6 +2733,15 @@ public class OrderService {
             reverseStockIntakeForPurchase(oldOrder);
         }
 
+        // Receipts recorded on the Credit Settlements screen are the customer's money, not part of the sale.
+        // Like an ERP reverse-and-reissue, the revision keeps them and re-applies them to the new invoice
+        // instead of voiding them with the old order (which made a settled customer owe the bill again).
+        List<PaymentAllocation> carriedSettlements = activeSettlementAllocations(
+                invoiceRepository.findByOrderId(id).stream().map(Invoice::getId).toList());
+        Set<UUID> keptReceiptIds = carriedSettlements.stream()
+                .map(PaymentAllocation::getPaymentId)
+                .collect(java.util.stream.Collectors.toSet());
+
         // 2. VOID the linked invoice
         List<UUID> oldInvoiceIdList = new java.util.ArrayList<>();
         String originalInvoiceNo = null;
@@ -2714,6 +2781,9 @@ public class OrderService {
         List<Payment> oldPayments = new java.util.ArrayList<>();
         String originalPaymentNo = null;
         for (Payment payment : paymentRepository.findByOrderId(id)) {
+            if (keptReceiptIds.contains(payment.getId())) {
+                continue; // credit settlement receipt: carried over to the new revision below
+            }
             oldPayments.add(payment);
             if (originalPaymentNo == null) {
                 originalPaymentNo = payment.getReferenceNo();
@@ -2916,6 +2986,9 @@ public class OrderService {
         if (shouldGenerateInvoice(saved)) {
             generateInvoice(saved, oldInvId, originalInvoiceNo, originalDailyBillNo);
         }
+        if (!carriedSettlements.isEmpty()) {
+            carrySettlementsToRevision(id, saved, carriedSettlements, keptReceiptIds);
+        }
         // Resolve payment method safely
         String paymentMethod = newOrder.getPaymentMethod();
         if (paymentMethod == null || paymentMethod.isBlank()) {
@@ -2932,7 +3005,11 @@ public class OrderService {
             }
         } else {
             // Sales
-            if ("PAID".equalsIgnoreCase(saved.getPaymentStatus())) {
+            if (!carriedSettlements.isEmpty()) {
+                // Paid (fully or partly) through carried Credit Settlements receipts: no checkout payment
+                // is regenerated, otherwise the customer would be charged twice.
+                accountingPostingService.postSaleCogs(saved);
+            } else if ("PAID".equalsIgnoreCase(saved.getPaymentStatus())) {
                 String salePaymentMethod = saved.getReference() != null ? saved.getReference() : "CASH";
                 List<OrderSettleRequest.PaymentSplitRequest> paymentSplits = new java.util.ArrayList<>();
                 if (oldPayments.size() > 1) {
@@ -3220,10 +3297,32 @@ public class OrderService {
         return hydrated;
     }
 
+    /**
+     * Edits a completed sale and settles the new revision (or completes it as credit) in ONE transaction.
+     * Previously the edit and the settle were two requests: when the settle failed (stock warning,
+     * constraint error, network drop, popup closed) the edit was already committed, leaving the revision
+     * COMPLETED with no payment and the old order VOID. Any failure here rolls back both.
+     */
+    @Transactional
+    public Order reviseAndSettle(UUID id, Order updates, OrderSettleRequest settle, OrderCreditCompletionRequest credit) {
+        if ((settle == null) == (credit == null)) {
+            throw new BusinessException("Provide either a payment or a credit completion for the edited order.");
+        }
+        Order revised = updateOrder(id, updates);
+        UUID revisedId = revised != null && revised.getId() != null ? revised.getId() : id;
+        return credit != null ? completeCreditOrder(revisedId, credit) : settleOrder(revisedId, settle);
+    }
+
     @Transactional
     public Order settleOrder(UUID id, OrderSettleRequest request) {
         Order order = getOrder(id);
         ensureOrderCanChange(order, "settle");
+        if (hasCarriedSettlements(order)) {
+            // The customer already paid part or all of this credit bill on the Credit Settlements screen.
+            // A cash/online settle here would charge them again for the full amount.
+            throw new BusinessException("This credit order already has payments from Credit Settlements. "
+                    + "Complete the edit as credit, then collect any remaining balance from Credit Settlements.");
+        }
 
         OrderSettleRequest safeRequest = request == null ? new OrderSettleRequest() : request;
         if (safeRequest.getConfirmStockWarning() != null) {
@@ -3235,17 +3334,7 @@ public class OrderService {
         }
 
         if (safeRequest.getDiscountAmount() != null) {
-            order.setOrderDiscountValue(BigDecimal.ZERO);
-            recalculateOrderTotals(order);
-            BigDecimal lineDiscountSum = order.getTotalDiscountAmount() != null ? order.getTotalDiscountAmount()
-                    : BigDecimal.ZERO;
-
-            BigDecimal requestedTotalDiscount = moneyValue(safeRequest.getDiscountAmount());
-            BigDecimal orderDiscountValue = requestedTotalDiscount.subtract(lineDiscountSum).max(BigDecimal.ZERO);
-
-            order.setOrderDiscountType("AMOUNT");
-            order.setOrderDiscountValue(orderDiscountValue);
-            order.setDiscountSource(com.restaurant.pos.order.domain.DiscountSource.MANUAL);
+            applyRequestedFaceDiscount(order, safeRequest.getDiscountAmount());
         }
 
         if (safeRequest.getLoyaltyAmount() != null) {
@@ -3310,13 +3399,19 @@ public class OrderService {
             throw new BusinessException("A loyalty discount was applied without redeeming any points.");
         }
 
-        // A credit sale is not paid at settle/edit time: no payment row is created and it stays PENDING
-        // until the credit customer pays. Creating a 0 payment here violates chk_payments_amount_paid_positive.
-        boolean creditSale = isSaleOrder(order) && Boolean.TRUE.equals(order.getIsCredit());
+        // A credit order settles with nothing paid now: no payment row is created (a 0 payment would
+        // violate chk_payments_amount_paid_positive) and it stays PENDING until the customer pays.
+        // Money actually collected on a credit order (amount > 0) is still recorded as a normal payment.
+        BigDecimal requestedPaid = safeRequest.getAmountPaid() != null
+                ? moneyValue(safeRequest.getAmountPaid())
+                : order.getGrandTotal();
+        boolean creditWithoutPayment = isSaleOrder(order)
+                && Boolean.TRUE.equals(order.getIsCredit())
+                && (requestedPaid == null || requestedPaid.signum() <= 0);
 
         order.setReference(paymentMethod);
         order.setOrderStatus("COMPLETED");
-        order.setPaymentStatus(creditSale ? "PENDING" : "PAID");
+        order.setPaymentStatus(creditWithoutPayment ? "PENDING" : "PAID");
 
         String settlementDescription = buildSettlementDescription(safeRequest, paymentMethod);
         if (!settlementDescription.isBlank()) {
@@ -3349,7 +3444,7 @@ public class OrderService {
             linkedInvoice = generatedInv;
         }
 
-        if (!creditSale) {
+        if (!creditWithoutPayment) {
             BigDecimal payable = saved.getGrandTotal();
             BigDecimal amountPaid = safeRequest.getAmountPaid() != null
                     ? moneyValue(safeRequest.getAmountPaid())
@@ -3373,7 +3468,6 @@ public class OrderService {
                     safeRequest.getCashAmount(), safeRequest.getOnlineAmount(), safeRequest.getPaymentSplits(),
                     settleRoundOff);
         }
-        // Credit sales (create/revise/settle) post COGS only; no payment row is created.
         accountingPostingService.postSaleCogs(saved);
 
         handleTableStatus(saved);
@@ -3423,7 +3517,10 @@ public class OrderService {
     public Order completeCreditOrder(UUID id, OrderCreditCompletionRequest request) {
         Order order = getOrder(id);
         ensureOrderCanChange(order, "settle");
-        if ("PAID".equalsIgnoreCase(order.getPaymentStatus())) {
+        // A revision of a settled credit order is PAID through its carried Credit Settlements receipts;
+        // completing it as credit again is how its edit is saved, so it is allowed.
+        if ("PAID".equalsIgnoreCase(order.getPaymentStatus())
+                && !(Boolean.TRUE.equals(order.getIsCredit()) && hasCarriedSettlements(order))) {
             throw new BusinessException("Paid orders cannot be converted to credit");
         }
 
@@ -3437,17 +3534,7 @@ public class OrderService {
         prepareCustomerFields(order);
 
         if (safeRequest.getDiscountAmount() != null) {
-            order.setOrderDiscountValue(BigDecimal.ZERO);
-            recalculateOrderTotals(order);
-            BigDecimal lineDiscountSum = order.getTotalDiscountAmount() != null ? order.getTotalDiscountAmount()
-                    : BigDecimal.ZERO;
-
-            BigDecimal requestedTotalDiscount = moneyValue(safeRequest.getDiscountAmount());
-            BigDecimal orderDiscountValue = requestedTotalDiscount.subtract(lineDiscountSum).max(BigDecimal.ZERO);
-
-            order.setOrderDiscountType("AMOUNT");
-            order.setOrderDiscountValue(orderDiscountValue);
-            order.setDiscountSource(com.restaurant.pos.order.domain.DiscountSource.MANUAL);
+            applyRequestedFaceDiscount(order, safeRequest.getDiscountAmount());
         }
 
         // Credit orders must never have round-off applied
@@ -3489,6 +3576,12 @@ public class OrderService {
                 Invoice updatedInvoice = invoiceRepository.save(invoice);
                 accountingPostingService.replaceInvoiceJournal(saved, updatedInvoice, "Credit customer attached");
             }
+        }
+        // An edited, already-settled credit order carries its Credit Settlements receipts: re-apply them so
+        // the customer only owes the difference (or nothing), not the whole bill again.
+        Invoice creditInvoice = activeInvoice(saved);
+        if (creditInvoice != null) {
+            applyCarriedSettlements(saved, creditInvoice);
         }
         accountingPostingService.postSaleCogs(saved);
 
@@ -4397,6 +4490,222 @@ public class OrderService {
      * A tolerance of ±0.05 is allowed to accommodate floating-point edge cases
      * without being too strict. Throws {@link BusinessException} on violation.
      */
+    /** Note on allocations created by a checkout/settle payment (createSinglePayment); everything else is a receipt. */
+    private static final String CHECKOUT_ALLOCATION_NOTE = "Checkout payment allocation";
+    private static final String REVISED_OVERPAYMENT_NOTE = "Unallocated credit overpayment (order revised)";
+
+    /**
+     * Active allocations of Credit Settlements receipts (not checkout payments) on the given invoices,
+     * whose receipt is still active.
+     */
+    private List<PaymentAllocation> activeSettlementAllocations(List<UUID> invoiceIds) {
+        if (invoiceIds == null || invoiceIds.isEmpty()) {
+            return List.of();
+        }
+        List<PaymentAllocation> result = new ArrayList<>();
+        for (UUID invoiceId : invoiceIds) {
+            for (PaymentAllocation allocation : paymentAllocationRepository.findByInvoiceId(invoiceId)) {
+                if (isActiveSettlementAllocation(allocation)) {
+                    result.add(allocation);
+                }
+            }
+        }
+        return result;
+    }
+
+    private boolean isActiveSettlementAllocation(PaymentAllocation allocation) {
+        if (allocation == null || !"Y".equalsIgnoreCase(allocation.getIsactive())
+                || CHECKOUT_ALLOCATION_NOTE.equals(allocation.getNotes())
+                || allocation.getPaymentId() == null) {
+            return false;
+        }
+        return paymentRepository.findById(allocation.getPaymentId())
+                .filter(p -> "Y".equalsIgnoreCase(p.getIsactive()) && !"VOID".equalsIgnoreCase(p.getDocStatus()))
+                .isPresent();
+    }
+
+    /**
+     * Moves carried Credit Settlements receipts from the voided order to its new revision and re-applies
+     * them to the revision's invoice (when it already exists; otherwise completeCreditOrder applies them).
+     */
+    private void carrySettlementsToRevision(UUID oldOrderId, Order revision, List<PaymentAllocation> carried,
+            Set<UUID> keptReceiptIds) {
+        for (UUID receiptId : keptReceiptIds) {
+            paymentRepository.findById(receiptId).ifPresent(receipt -> {
+                if (Objects.equals(receipt.getOrderId(), oldOrderId)) {
+                    receipt.setOrderId(revision.getId());
+                    receipt.setInvoiceId(null);
+                    paymentRepository.save(receipt);
+                }
+            });
+        }
+        for (PaymentAllocation allocation : carried) {
+            allocation.setOrderId(revision.getId());
+            allocation.setInvoiceId(null);
+            paymentAllocationRepository.save(allocation);
+        }
+        log.info("Carried {} credit settlement allocation(s) from order {} to revision {}",
+                carried.size(), oldOrderId, revision.getId());
+        Invoice invoice = activeInvoice(revision);
+        if (invoice != null) {
+            applyCarriedSettlements(revision, invoice);
+        }
+    }
+
+    private Invoice activeInvoice(Order order) {
+        return invoiceRepository.findByOrderId(order.getId()).stream()
+                .filter(inv -> !isVoidStatus(inv.getStatus()) && !isVoidStatus(inv.getDocStatus()))
+                .findFirst()
+                .orElse(null);
+    }
+
+    /** True when the order carries Credit Settlements receipts (e.g. a settled credit order that was edited). */
+    private boolean hasCarriedSettlements(Order order) {
+        return order != null && order.getId() != null
+                && paymentAllocationRepository.findByOrderIdAndIsactive(order.getId(), "Y").stream()
+                        .anyMatch(this::isActiveSettlementAllocation);
+    }
+
+    /**
+     * Applies the order's carried Credit Settlements receipts to its invoice, oldest first, capped at the
+     * bill total; any surplus becomes unallocated customer credit. Sets the invoice's amount due and status
+     * and the order's payment status. Returns the remaining amount due, or null when nothing is carried.
+     */
+    private BigDecimal applyCarriedSettlements(Order order, Invoice invoice) {
+        if (order == null || invoice == null) {
+            return null;
+        }
+        List<PaymentAllocation> allocations = paymentAllocationRepository
+                .findByOrderIdAndIsactive(order.getId(), "Y").stream()
+                .filter(this::isActiveSettlementAllocation)
+                .filter(a -> a.getInvoiceId() == null || a.getInvoiceId().equals(invoice.getId()))
+                .sorted(Comparator.comparing(PaymentAllocation::getAllocationDate,
+                        Comparator.nullsFirst(Comparator.naturalOrder())))
+                .toList();
+        if (allocations.isEmpty()) {
+            return null;
+        }
+        BigDecimal capacity = moneyValue(order.getGrandTotal()).max(BigDecimal.ZERO);
+        BigDecimal applied = BigDecimal.ZERO;
+        for (PaymentAllocation allocation : allocations) {
+            BigDecimal amount = moneyValue(allocation.getAllocatedAmount());
+            BigDecimal apply = amount.min(capacity);
+            UUID creditCustomerId = allocation.getCreditCustomerId() != null
+                    ? allocation.getCreditCustomerId() : order.getCreditCustomerId();
+            if (apply.signum() <= 0) {
+                // Bill is already covered: the receipt amount goes to the customer's other open bills
+                // (oldest first); only what is left stays as unallocated customer credit.
+                allocation.setIsactive("N"); // kept for history; its amount is re-allocated below
+                paymentAllocationRepository.save(allocation);
+                applySurplusOldestFirst(allocation, creditCustomerId, amount, invoice.getId());
+                continue;
+            }
+            if (apply.compareTo(amount) < 0) {
+                applySurplusOldestFirst(allocation, creditCustomerId, amount.subtract(apply), invoice.getId());
+                allocation.setAllocatedAmount(apply);
+            }
+            allocation.setInvoiceId(invoice.getId());
+            allocation.setOrderId(order.getId());
+            paymentAllocationRepository.save(allocation);
+            paymentRepository.findById(allocation.getPaymentId()).ifPresent(receipt -> {
+                if (Objects.equals(receipt.getOrderId(), order.getId()) && receipt.getInvoiceId() == null) {
+                    receipt.setInvoiceId(invoice.getId());
+                    paymentRepository.save(receipt);
+                }
+            });
+            capacity = capacity.subtract(apply);
+            applied = applied.add(apply);
+        }
+        BigDecimal due = capacity.max(BigDecimal.ZERO);
+        invoice.setAmountDue(due);
+        if (due.signum() <= 0) {
+            invoice.setStatus("PAID");
+            invoice.setIsPaid(true);
+        } else {
+            invoice.setStatus(applied.signum() > 0 ? "PARTIAL" : "UNPAID");
+            invoice.setIsPaid(false);
+        }
+        invoiceRepository.save(invoice);
+        // Same order payment statuses as Credit Settlements (applyInvoicePayment).
+        order.setPaymentStatus(due.signum() <= 0 ? "PAID" : (applied.signum() > 0 ? "PARTIAL" : "PENDING"));
+        orderRepository.save(order);
+        return due;
+    }
+
+    /**
+     * Applies a receipt surplus (left over after an edit lowered the bill) to the credit customer's other
+     * open bills, oldest first, like Credit Settlements' OLDEST_FIRST mode. Whatever remains is recorded
+     * as unallocated customer credit.
+     */
+    private void applySurplusOldestFirst(PaymentAllocation source, UUID creditCustomerId, BigDecimal surplus,
+            UUID excludeInvoiceId) {
+        BigDecimal remaining = moneyValue(surplus);
+        if (remaining.signum() <= 0) {
+            return;
+        }
+        if (creditCustomerId != null) {
+            List<Invoice> openBills = invoiceRepository.findAll((root, query, cb) -> {
+                List<jakarta.persistence.criteria.Predicate> p = new ArrayList<>();
+                p.add(cb.equal(root.get("clientId"), source.getClientId()));
+                p.add(cb.equal(root.get("creditCustomerId"), creditCustomerId));
+                p.add(cb.equal(root.get("invoiceType"), InvoiceType.CUSTOMER_INVOICE));
+                p.add(cb.or(cb.isNull(root.get("isactive")),
+                        cb.notEqual(cb.upper(root.get("isactive").as(String.class)), "N")));
+                p.add(cb.not(cb.upper(root.get("status").as(String.class)).in("VOID", "VOIDED")));
+                p.add(cb.greaterThan(root.get("amountDue"), BigDecimal.ZERO));
+                if (excludeInvoiceId != null) {
+                    p.add(cb.notEqual(root.get("id"), excludeInvoiceId));
+                }
+                query.orderBy(cb.asc(root.get("invoiceDate")), cb.asc(root.get("createdAt")));
+                return cb.and(p.toArray(new jakarta.persistence.criteria.Predicate[0]));
+            });
+            for (Invoice bill : openBills) {
+                if (remaining.signum() <= 0) {
+                    break;
+                }
+                BigDecimal billDue = moneyValue(bill.getAmountDue());
+                BigDecimal apply = billDue.min(remaining);
+                if (apply.signum() <= 0) {
+                    continue;
+                }
+                saveSettlementAllocation(source, creditCustomerId, bill.getId(), bill.getOrderId(), apply,
+                        "Oldest-first credit payment allocation (order revised)");
+                BigDecimal newDue = billDue.subtract(apply);
+                bill.setAmountDue(newDue.max(BigDecimal.ZERO));
+                bill.setStatus(newDue.signum() <= 0 ? "PAID" : "PARTIAL");
+                bill.setIsPaid(newDue.signum() <= 0);
+                invoiceRepository.save(bill);
+                if (bill.getOrderId() != null) {
+                    orderRepository.findById(bill.getOrderId()).ifPresent(billOrder -> {
+                        billOrder.setPaymentStatus(newDue.signum() <= 0 ? "PAID" : "PARTIAL");
+                        orderRepository.save(billOrder);
+                    });
+                }
+                remaining = remaining.subtract(apply);
+            }
+        }
+        if (remaining.signum() > 0) {
+            saveSettlementAllocation(source, creditCustomerId, null, null, remaining, REVISED_OVERPAYMENT_NOTE);
+        }
+    }
+
+    private void saveSettlementAllocation(PaymentAllocation source, UUID creditCustomerId, UUID invoiceId,
+            UUID orderId, BigDecimal amount, String notes) {
+        PaymentAllocation allocation = PaymentAllocation.builder()
+                .paymentId(source.getPaymentId())
+                .invoiceId(invoiceId)
+                .orderId(orderId)
+                .creditCustomerId(creditCustomerId)
+                .allocatedAmount(moneyValue(amount))
+                .allocationDate(source.getAllocationDate())
+                .status("POSTED")
+                .notes(notes)
+                .build();
+        allocation.setClientId(source.getClientId());
+        allocation.setOrgId(source.getOrgId());
+        paymentAllocationRepository.save(allocation);
+    }
+
     private void validatePaymentInvariant(BigDecimal invoiceTotal, BigDecimal roundOff, BigDecimal amountPaid) {
         if (invoiceTotal == null || amountPaid == null)
             return;

@@ -68,6 +68,10 @@ public class SystemConfiguration {
     private boolean discountEnabled;
     private boolean purchaseEnabled;
     private boolean barcodeScannerEnabled;
+    /** First-time user guide (screen walkthroughs). Off by default. */
+    @Builder.Default
+    @Column(name = "user_guide_enabled")
+    private boolean userGuideEnabled = false;
     @Builder.Default
     @Column(name = "payroll_enabled")
     private boolean payrollEnabled = false;

@@ -77,6 +77,10 @@ public class PublicDigitalInvoiceDto {
         private BigDecimal quantity;
         private BigDecimal unitPrice;
         private BigDecimal taxRate;
+        /** EXCLUSIVE / INCLUSIVE / NONE — lets the page show the discount as entered (pre-tax for EXCLUSIVE). */
+        private String taxType;
+        /** Customer-visible (face) discount on this line, incl. its share of the order discount. */
+        private BigDecimal discountAmount;
         private BigDecimal lineTotal;
         private String description;
     }

@@ -14,6 +14,7 @@ import com.restaurant.pos.order.dto.OrderResponseDto;
 import com.restaurant.pos.order.dto.OrderDtoMapper;
 import com.restaurant.pos.order.dto.OrderCancelRequest;
 import com.restaurant.pos.order.dto.OrderCreditCompletionRequest;
+import com.restaurant.pos.order.dto.OrderReviseAndSettleRequest;
 import com.restaurant.pos.order.dto.OrderAddTableRequest;
 import com.restaurant.pos.order.dto.OrderMergeRequest;
 import com.restaurant.pos.order.dto.OrderChangeTypeRequest;
@@ -437,6 +438,39 @@ public class OrderController {
                 idempotencyKey,
                 OrderResponseDto.class,
                 () -> orderDtoMapper.toResponseDto(orderService.settleOrder(id, request))
+        );
+        return ResponseEntity.ok(ApiResponse.successWithWarnings(responseDto, responseDto != null ? responseDto.getWarnings() : null));
+    }
+
+    @PostMapping("/{id}/revise-and-settle")
+    @PreAuthorize("hasAnyRole('SUPER_ADMIN', 'ADMIN', 'MANAGER', 'STAFF') or hasAuthority('ORDER_SETTLE')")
+    @Operation(summary = "Edit and settle a completed order", description = "Applies the order edit (new revision) and settles it, or completes it as credit, in one transaction. If either step fails nothing is saved. Replays identically if a duplicate Idempotency-Key is provided.")
+    @ApiResponses(value = {
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200", description = "Order revised and settled"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400", description = "Validation failed; nothing was saved"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409", description = "Stock warning needs confirmation; nothing was saved", content = @Content),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "401", description = "Unauthorized access", content = @Content),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "403", description = "Forbidden access", content = @Content),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "404", description = "Order not found", content = @Content)
+    })
+    public ResponseEntity<ApiResponse<OrderResponseDto>> reviseAndSettleOrder(
+            @Parameter(description = "UUID of the completed order being edited", required = true) @PathVariable UUID id,
+            @Parameter(description = "Optional idempotency key to prevent a double edit/payment") @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
+            @Valid @RequestBody OrderReviseAndSettleRequest request) {
+        log.info("Revising and settling order | id={} | mode={}", id, request.getCredit() != null ? "CREDIT"
+                : (request.getSettle() != null ? request.getSettle().getPaymentMethod() : "none"));
+        Order updates = orderDtoMapper.toEntity(request.getOrder());
+        if (updates != null && updates.getLines() != null && !updates.getLines().isEmpty()) {
+            // Same check as PATCH /orders/{id}: only lines not already on the order are checked.
+            channelAvailabilityGuard.assertUpdateAllowed(orderService.getOrder(id), updates);
+        }
+        OrderResponseDto responseDto = idempotencyGuard.execute(
+                "revise-and-settle",
+                id,
+                idempotencyKey,
+                OrderResponseDto.class,
+                () -> orderDtoMapper.toResponseDto(
+                        orderService.reviseAndSettle(id, updates, request.getSettle(), request.getCredit()))
         );
         return ResponseEntity.ok(ApiResponse.successWithWarnings(responseDto, responseDto != null ? responseDto.getWarnings() : null));
     }

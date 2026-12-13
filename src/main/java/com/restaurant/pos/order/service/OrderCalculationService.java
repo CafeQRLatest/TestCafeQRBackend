@@ -26,8 +26,11 @@ import java.util.stream.Collectors;
  *   <li>{@code FaceAmount} — customer-visible monetary amount (tax-inclusive for inclusive lines,
  *       same as base for NONE/zero-rate items).  Always represents what the customer sees on their bill.</li>
  *   <li>{@code BaseAmount} — ex-tax taxable base used for GST computation.</li>
- *   <li>Order-level discounts are always allocated against {@code faceAfterLineDiscount} (customer-visible
- *       eligible amount per line), then the base share is derived by back-calculating through the tax factor.</li>
+ *   <li>AMOUNT discounts on an EXCLUSIVE taxed line are pre-tax: they reduce the ex-tax base and tax is charged
+ *       on the reduced base (100 − 10 = 90, +5% = 94.50). On INCLUSIVE lines (packaged goods / MRP) and NONE
+ *       lines they reduce the face price and tax is backed out of it. PERCENT discounts are tax-neutral.</li>
+ *   <li>Order-level AMOUNT discounts are allocated per line by "discount basis" (base for EXCLUSIVE, face for
+ *       INCLUSIVE/NONE).</li>
  * </ul>
  */
 @Slf4j
@@ -84,54 +87,75 @@ public class OrderCalculationService {
         if (orderDiscVal.compareTo(BigDecimal.ZERO) > 0
                 && totalFaceAfterLineDiscount.compareTo(BigDecimal.ZERO) > 0) {
 
+            // AMOUNT discounts are allocated in each line's "discount basis":
+            //   EXCLUSIVE taxed line  → ex-tax base (pre-tax discount, tax charged on the reduced base)
+            //   INCLUSIVE / NONE line → customer-visible face amount (tax backed out of the reduced price)
+            BigDecimal totalDiscountBasis = eligibleLines.stream()
+                    .map(this::discountBasis)
+                    .reduce(BigDecimal.ZERO, (a, b) -> a.add(b));
+
             if ("AMOUNT".equals(orderDiscType)
-                    && orderDiscVal.compareTo(totalFaceAfterLineDiscount) > 0) {
+                    && orderDiscVal.compareTo(totalDiscountBasis) > 0) {
                 throw new BusinessException(
                         "Order discount cannot exceed the eligible total ("
-                                + totalFaceAfterLineDiscount.setScale(dp, ROUNDING) + ").");
+                                + totalDiscountBasis.setScale(dp, ROUNDING) + ").");
             }
 
-            BigDecimal totalOrderDiscFace;
+            BigDecimal totalOrderDisc;
             if ("PERCENT".equals(orderDiscType)) {
-                totalOrderDiscFace = totalFaceAfterLineDiscount
+                totalOrderDisc = totalFaceAfterLineDiscount
                         .multiply(orderDiscVal.divide(BigDecimal.valueOf(100), INTERNAL_SCALE, ROUNDING))
                         .setScale(dp, ROUNDING);
             } else {
-                // AMOUNT — already validated ≤ totalFaceAfterLineDiscount
-                totalOrderDiscFace = orderDiscVal.setScale(dp, ROUNDING);
+                // AMOUNT — already validated ≤ totalDiscountBasis
+                totalOrderDisc = orderDiscVal.setScale(dp, ROUNDING);
             }
 
-            BigDecimal allocatedFaceSum = BigDecimal.ZERO;
+            BigDecimal allocatedSum = BigDecimal.ZERO;
 
             for (int i = 0; i < eligibleLines.size(); i++) {
                 CalculatedLine cl = eligibleLines.get(i);
                 BigDecimal lineRate = cl.getTaxRate().divide(BigDecimal.valueOf(100), INTERNAL_SCALE, ROUNDING);
+                boolean isLast = i == eligibleLines.size() - 1;
+                boolean noTax = cl.getTaxType() == TaxType.NONE || lineRate.compareTo(BigDecimal.ZERO) == 0;
 
                 BigDecimal itemDiscFace;
-                if (i == eligibleLines.size() - 1) {
-                    // Last eligible line absorbs the remainder to eliminate rounding drift
-                    itemDiscFace = totalOrderDiscFace.subtract(allocatedFaceSum);
-                } else if ("PERCENT".equals(orderDiscType)) {
-                    // Direct per-line percentage: each line's share = its face × pct
-                    itemDiscFace = cl.getFaceAfterLineDiscount()
-                            .multiply(orderDiscVal.divide(BigDecimal.valueOf(100), INTERNAL_SCALE, ROUNDING))
-                            .setScale(dp, ROUNDING);
-                    allocatedFaceSum = allocatedFaceSum.add(itemDiscFace);
-                } else {
-                    // Proportional amount allocation by face eligible amount
-                    BigDecimal shareRatio = cl.getFaceAfterLineDiscount()
-                            .divide(totalFaceAfterLineDiscount, INTERNAL_SCALE, ROUNDING);
-                    itemDiscFace = totalOrderDiscFace.multiply(shareRatio).setScale(dp, ROUNDING);
-                    allocatedFaceSum = allocatedFaceSum.add(itemDiscFace);
-                }
-
-                // Derive base from face using the tax factor — uniform for inclusive and exclusive
                 BigDecimal itemDiscBase;
-                if (cl.getTaxType() == TaxType.NONE || lineRate.compareTo(BigDecimal.ZERO) == 0) {
-                    itemDiscBase = itemDiscFace;
+
+                if ("PERCENT".equals(orderDiscType)) {
+                    // Percentage is tax-neutral: per-line face percentage, last line absorbs the remainder
+                    if (isLast) {
+                        itemDiscFace = totalOrderDisc.subtract(allocatedSum);
+                    } else {
+                        itemDiscFace = cl.getFaceAfterLineDiscount()
+                                .multiply(orderDiscVal.divide(BigDecimal.valueOf(100), INTERNAL_SCALE, ROUNDING))
+                                .setScale(dp, ROUNDING);
+                        allocatedSum = allocatedSum.add(itemDiscFace);
+                    }
+                    itemDiscBase = noTax
+                            ? itemDiscFace
+                            : itemDiscFace.divide(BigDecimal.ONE.add(lineRate), INTERNAL_SCALE, ROUNDING);
                 } else {
-                    itemDiscBase = itemDiscFace.divide(
-                            BigDecimal.ONE.add(lineRate), INTERNAL_SCALE, ROUNDING);
+                    // Proportional amount allocation by discount basis; last line absorbs the remainder
+                    BigDecimal share;
+                    if (isLast) {
+                        share = totalOrderDisc.subtract(allocatedSum);
+                    } else {
+                        BigDecimal shareRatio = discountBasis(cl)
+                                .divide(totalDiscountBasis, INTERNAL_SCALE, ROUNDING);
+                        share = totalOrderDisc.multiply(shareRatio).setScale(dp, ROUNDING);
+                        allocatedSum = allocatedSum.add(share);
+                    }
+
+                    if (isPreTaxBasis(cl.getTaxType(), cl.getTaxRate())) {
+                        itemDiscBase = share;
+                        itemDiscFace = share.multiply(BigDecimal.ONE.add(lineRate)).setScale(dp, ROUNDING);
+                    } else {
+                        itemDiscFace = share;
+                        itemDiscBase = noTax
+                                ? share
+                                : share.divide(BigDecimal.ONE.add(lineRate), INTERNAL_SCALE, ROUNDING);
+                    }
                 }
 
                 cl.setAllocatedOrderDiscountBase(itemDiscBase);
@@ -162,13 +186,9 @@ public class OrderCalculationService {
             BigDecimal tax;
             BigDecimal total;
 
-            // Discounts are face (customer-visible) amounts. For a discounted EXCLUSIVE line, building up
-            // from the rounded base can drift a cent from (gross face − discount face), e.g. 118 − 10 → 108.01.
-            // So discounted exclusive lines also derive taxable/tax from the final face total.
-            boolean hasDiscount = cl.getLineDiscountFaceAmount().compareTo(BigDecimal.ZERO) > 0
-                    || cl.getAllocatedOrderDiscountFace().compareTo(BigDecimal.ZERO) > 0;
-            boolean deriveFromFace = cl.getTaxType() == TaxType.INCLUSIVE
-                    || (cl.getTaxType() == TaxType.EXCLUSIVE && hasDiscount);
+            // INCLUSIVE lines: discounts reduce the face (MRP) price, so taxable/tax are derived from the final
+            // face total. EXCLUSIVE lines: discounts reduce the ex-tax base, so tax is charged on the discounted base.
+            boolean deriveFromFace = cl.getTaxType() == TaxType.INCLUSIVE;
 
             if (deriveFromFace) {
                 // Derive taxable from the final customer-visible face total
@@ -366,12 +386,19 @@ public class OrderCalculationService {
             lineDiscBase = grossBase.multiply(dVal.divide(BigDecimal.valueOf(100), INTERNAL_SCALE, ROUNDING));
             lineDiscFace = lineDiscBase.multiply(BigDecimal.ONE.add(lineRate)); // face impact
         } else {
-            // AMOUNT = customer-visible (face) discount — uniform for INCLUSIVE, EXCLUSIVE, NONE
-            lineDiscFace = safe(dVal);
-            if (taxType == TaxType.NONE || rate.compareTo(BigDecimal.ZERO) == 0) {
-                lineDiscBase = lineDiscFace;
+            if (isPreTaxBasis(taxType, rate)) {
+                // EXCLUSIVE: the amount is a pre-tax (taxable value) discount; tax is charged on the reduced base.
+                lineDiscBase = safe(dVal);
+                lineDiscFace = lineDiscBase.multiply(BigDecimal.ONE.add(lineRate));
             } else {
-                lineDiscBase = lineDiscFace.divide(BigDecimal.ONE.add(lineRate), INTERNAL_SCALE, ROUNDING);
+                // INCLUSIVE (MRP / packaged) and NONE: the amount is the customer-visible (face) discount;
+                // tax is backed out of the reduced face price.
+                lineDiscFace = safe(dVal);
+                if (taxType == TaxType.NONE || rate.compareTo(BigDecimal.ZERO) == 0) {
+                    lineDiscBase = lineDiscFace;
+                } else {
+                    lineDiscBase = lineDiscFace.divide(BigDecimal.ONE.add(lineRate), INTERNAL_SCALE, ROUNDING);
+                }
             }
         }
 
@@ -471,6 +498,11 @@ public class OrderCalculationService {
         return rounded.subtract(sumTotal);
     }
 
+    /** EXCLUSIVE taxed lines take AMOUNT discounts off the ex-tax base; all others off the face amount. */
+    private static boolean isPreTaxBasis(TaxType taxType, BigDecimal rate) {
+        return taxType == TaxType.EXCLUSIVE && rate.compareTo(BigDecimal.ZERO) > 0;
+    }
+
     /** Normalises discount type strings to "PERCENT" or "AMOUNT". Rejects any other value. */
     private String resolveDiscountType(String raw) {
         if (raw == null || raw.isBlank()) return "AMOUNT";
@@ -480,6 +512,12 @@ public class OrderCalculationService {
             throw new BusinessException("Invalid discount type: " + raw);
         }
         return normalized;
+    }
+
+    private BigDecimal discountBasis(CalculatedLine cl) {
+        return isPreTaxBasis(cl.getTaxType(), cl.getTaxRate())
+                ? cl.getBaseAfterLineDiscount()
+                : cl.getFaceAfterLineDiscount();
     }
 
     private BigDecimal safe(BigDecimal v) {

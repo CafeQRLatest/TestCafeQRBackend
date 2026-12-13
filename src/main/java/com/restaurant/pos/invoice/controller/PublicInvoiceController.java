@@ -155,6 +155,8 @@ public class PublicInvoiceController {
                         .quantity(l.getQuantity() != null ? l.getQuantity() : BigDecimal.ONE)
                         .unitPrice(l.getUnitPrice() != null ? l.getUnitPrice() : BigDecimal.ZERO)
                         .taxRate(l.getTaxRate())
+                        .taxType(l.getTaxType() != null ? l.getTaxType().name() : null)
+                        .discountAmount(l.getDiscountAmount())
                         .lineTotal(l.getLineTotal() != null ? l.getLineTotal() : BigDecimal.ZERO)
                         .description(l.getDescription())
                         .lineName(l.getLineName())

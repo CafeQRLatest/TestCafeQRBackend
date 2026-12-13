@@ -77,7 +77,7 @@ class FinancialParityTest {
                                 .quantity(item.quantity)
                                 .unitPrice(item.price)
                                 .taxRate(item.taxRate)
-                                .taxType(item.taxType != null ? item.taxType : "EXCLUSIVE")
+                                .taxType(item.taxType) // null → falls back to the tax setting, same as the JS engine
                                 .isPackagedGood(item.isPackaged)
                                 .lineDiscountType(lineDiscountType)
                                 .lineDiscountValue(lineDiscountValue)

@@ -125,15 +125,81 @@ class OrderCalculationServiceTest {
 
         CalculationResult result = calculationService.calculate(request, config);
 
-        // Face pool = 200 × 1.18 = 236.  Discount ₹20 (face).
-        // Ex-tax discount = 20 / 1.18 = 16.95 (HALF_UP dp=8).
-        // Taxable = 200 - 16.95 = 183.05.
-        // Tax = 183.05 × 18% = 32.95.  Total = 216.00.
+        // EXCLUSIVE: discount 20 is pre-tax. Taxable = 200 - 20 = 180. Tax = 180 × 18% = 32.40. Total = 212.40.
+        // Customer-visible (face) discount = 20 × 1.18 = 23.60 (236.00 - 212.40).
         assertThat(result.getGrossAmount()).isEqualByComparingTo("236.00");
-        assertThat(result.getTaxableAmount()).isEqualByComparingTo("183.05");
-        assertThat(result.getTotalTax()).isEqualByComparingTo("32.95");
-        assertThat(result.getGrandTotal()).isEqualByComparingTo("216.00");
-        assertThat(result.getOrderDiscountDisplayAmount()).isEqualByComparingTo("20.00");
+        assertThat(result.getTaxableAmount()).isEqualByComparingTo("180.00");
+        assertThat(result.getTotalTax()).isEqualByComparingTo("32.40");
+        assertThat(result.getGrandTotal()).isEqualByComparingTo("212.40");
+        assertThat(result.getOrderDiscountDisplayAmount()).isEqualByComparingTo("23.60");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // TC-03b  EXCLUSIVE 5%: 100 net, 10 discount → 90 + 4.50 = 94.50 (not 95.00)
+    // ─────────────────────────────────────────────────────────────────────────
+    @Test
+    void tc03b_exclusiveFivePercentAmountDiscountIsPreTax() {
+        ConfigurationDto config = ConfigurationDto.builder()
+                .taxEnabled(true)
+                .pricesIncludeTax(false)
+                .currencyDecimalPlaces(2)
+                .build();
+
+        CalculationLineRequest line = CalculationLineRequest.builder()
+                .productId(UUID.randomUUID())
+                .quantity(BigDecimal.ONE)
+                .unitPrice(new BigDecimal("100.00"))
+                .taxRate(new BigDecimal("5.00"))
+                .taxType("EXCLUSIVE")
+                .build();
+
+        CalculationRequest request = CalculationRequest.builder()
+                .lines(List.of(line))
+                .orderDiscountType("AMOUNT")
+                .orderDiscountValue(new BigDecimal("10.00"))
+                .build();
+
+        CalculationResult result = calculationService.calculate(request, config);
+
+        assertThat(result.getGrossAmount()).isEqualByComparingTo("105.00");
+        assertThat(result.getTaxableAmount()).isEqualByComparingTo("90.00");
+        assertThat(result.getTotalTax()).isEqualByComparingTo("4.50");
+        assertThat(result.getGrandTotal()).isEqualByComparingTo("94.50");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // TC-03c  Packaged (always INCLUSIVE) item: discount comes off the MRP, tax backed out
+    // ─────────────────────────────────────────────────────────────────────────
+    @Test
+    void tc03c_packagedInclusiveAmountDiscountIsOffMrp() {
+        // Tax settings say EXCLUSIVE, but a packaged good is always INCLUSIVE.
+        ConfigurationDto config = ConfigurationDto.builder()
+                .taxEnabled(true)
+                .pricesIncludeTax(false)
+                .currencyDecimalPlaces(2)
+                .build();
+
+        CalculationLineRequest line = CalculationLineRequest.builder()
+                .productId(UUID.randomUUID())
+                .quantity(BigDecimal.ONE)
+                .unitPrice(new BigDecimal("105.00")) // MRP
+                .taxRate(new BigDecimal("5.00"))
+                .isPackagedGood(true)
+                .build();
+
+        CalculationRequest request = CalculationRequest.builder()
+                .lines(List.of(line))
+                .orderDiscountType("AMOUNT")
+                .orderDiscountValue(new BigDecimal("10.00"))
+                .build();
+
+        CalculationResult result = calculationService.calculate(request, config);
+
+        // MRP 105 - 10 = 95.00; taxable = 95 / 1.05 = 90.48; tax = 4.52.
+        assertThat(result.getLines().get(0).getTaxType()).isEqualTo(TaxType.INCLUSIVE);
+        assertThat(result.getTaxableAmount()).isEqualByComparingTo("90.48");
+        assertThat(result.getTotalTax()).isEqualByComparingTo("4.52");
+        assertThat(result.getGrandTotal()).isEqualByComparingTo("95.00");
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -202,24 +268,24 @@ class OrderCalculationServiceTest {
         CalculationRequest request = CalculationRequest.builder()
                 .lines(List.of(line1, line2))
                 .orderDiscountType("AMOUNT")
-                .orderDiscountValue(new BigDecimal("20.00"))
+                .orderDiscountValue(new BigDecimal("21.80"))
                 .build();
 
         CalculationResult result = calculationService.calculate(request, config);
 
-        // Face pool = 118 (excl) + 118 (incl) = 236. Discount ₹20.
-        // Proportional: each line share = 10.00 face.
-        //   Line 1 (EXCLUSIVE, discounted): faceTotal = 118 - 10 = 108.00. taxable = 108/1.18 = 91.53. tax = 16.47.
-        //   (Building up from base would give 91.53 + 16.48 = 108.01 — a 1-cent drift from 118 - 10.)
-        //   Line 2 (INCLUSIVE): faceTotal = 118 - 10 = 108.00. taxable = 91.53. tax = 16.47.
-        // Grand total = 108.00 + 108.00 = 216.00 = 236 - 20.
-        assertThat(result.getGrandTotal()).isEqualByComparingTo("216.00");
-        assertThat(result.getLines().get(0).getLineTotal()).isEqualByComparingTo("108.00");
-        assertThat(result.getLines().get(0).getTaxAmount()).isEqualByComparingTo("16.47");
-        assertThat(result.getLines().get(0).getAllocatedOrderDiscountFace()).isEqualByComparingTo("10.00");
-        assertThat(result.getLines().get(1).getAllocatedOrderDiscountFace()).isEqualByComparingTo("10.00");
-        assertThat(result.getLines().get(0).getAllocatedOrderDiscountBase()).isEqualByComparingTo("8.47");
-        assertThat(result.getLines().get(1).getAllocatedOrderDiscountBase()).isEqualByComparingTo("8.47");
+        // Discount basis: line 1 EXCLUSIVE → ex-tax base 100; line 2 INCLUSIVE → face 118. Pool = 218.
+        // Discount 21.80 split by basis: line 1 = 10.00 (pre-tax), line 2 = 11.80 (off MRP).
+        //   Line 1: taxable = 100 - 10 = 90.00. tax = 16.20. total = 106.20. face discount = 10 × 1.18 = 11.80.
+        //   Line 2: face = 118 - 11.80 = 106.20. taxable = 90.00. tax = 16.20.
+        assertThat(result.getGrandTotal()).isEqualByComparingTo("212.40");
+        assertThat(result.getLines().get(0).getLineTotal()).isEqualByComparingTo("106.20");
+        assertThat(result.getLines().get(0).getTaxAmount()).isEqualByComparingTo("16.20");
+        assertThat(result.getLines().get(1).getLineTotal()).isEqualByComparingTo("106.20");
+        assertThat(result.getLines().get(1).getTaxAmount()).isEqualByComparingTo("16.20");
+        assertThat(result.getLines().get(0).getAllocatedOrderDiscountFace()).isEqualByComparingTo("11.80");
+        assertThat(result.getLines().get(1).getAllocatedOrderDiscountFace()).isEqualByComparingTo("11.80");
+        assertThat(result.getLines().get(0).getAllocatedOrderDiscountBase()).isEqualByComparingTo("10.00");
+        assertThat(result.getLines().get(1).getAllocatedOrderDiscountBase()).isEqualByComparingTo("10.00");
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -316,21 +382,22 @@ class OrderCalculationServiceTest {
                 .taxRate(new BigDecimal("18.00"))
                 .taxType("EXCLUSIVE")
                 .lineDiscountType("AMOUNT")
-                .lineDiscountValue(new BigDecimal("10.00")) // ex-tax face discount ₹10
+                .lineDiscountValue(new BigDecimal("10.00")) // pre-tax discount 10
                 .build();
 
         CalculationRequest request = CalculationRequest.builder()
                 .lines(List.of(line))
                 .orderDiscountType("AMOUNT")
-                .orderDiscountValue(new BigDecimal("9.00")) // face ₹9
+                .orderDiscountValue(new BigDecimal("9.00")) // pre-tax 9
                 .build();
 
         CalculationResult result = calculationService.calculate(request, config);
 
-        // After line discount: baseAfter = 91.53. faceAfter = 108.00.
-        // Order discount ₹9 (face).  Ex-tax = 9 / 1.18 = 7.63.
-        // Final taxable = 91.53 - 7.63 = 83.90. tax = 83.90 × 18% = 15.10. total = 99.00.
-        assertThat(result.getGrandTotal()).isEqualByComparingTo("99.00");
+        // Line discount 10 (pre-tax): baseAfter = 90.00.
+        // Order discount 9 (pre-tax): taxable = 81.00. tax = 81.00 × 18% = 14.58. total = 95.58.
+        assertThat(result.getTaxableAmount()).isEqualByComparingTo("81.00");
+        assertThat(result.getTotalTax()).isEqualByComparingTo("14.58");
+        assertThat(result.getGrandTotal()).isEqualByComparingTo("95.58");
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -522,12 +589,12 @@ class OrderCalculationServiceTest {
         CalculationRequest request = CalculationRequest.builder()
                 .lines(List.of(paidLine, freeLine))
                 .orderDiscountType("AMOUNT")
-                .orderDiscountValue(new BigDecimal("23.60")) // = 100% of face pool of paid line
+                .orderDiscountValue(new BigDecimal("20.00")) // = 100% of the ex-tax base of the paid line (face 23.60)
                 .build();
 
         CalculationResult result = calculationService.calculate(request, config);
 
-        // Only paidLine is eligible (face > 0). Entire discount goes to it.
+        // Only paidLine is eligible (face > 0). Entire discount goes to it (pre-tax 20.00 = face 23.60).
         assertThat(result.getLines().get(0).getAllocatedOrderDiscountFace()).isEqualByComparingTo("23.60");
         assertThat(result.getLines().get(1).getAllocatedOrderDiscountFace()).isEqualByComparingTo("0.00");
         assertThat(result.getGrandTotal()).isEqualByComparingTo("0.00");

@@ -271,6 +271,7 @@ public class SystemConfigurationService {
                 .discountEnabled(true)
                 .purchaseEnabled(true)
                 .barcodeScannerEnabled(false)
+                .userGuideEnabled(false)
                 .payrollEnabled(false)
                 .mcpEnabled(false)
                 .takeawayAutoPrintKotOnSettle(false)
@@ -332,6 +333,7 @@ public class SystemConfigurationService {
                 .posProductListingEnabled(source.isPosProductListingEnabled())
                 .discountEnabled(source.isDiscountEnabled())
                 .barcodeScannerEnabled(source.isBarcodeScannerEnabled())
+                .userGuideEnabled(source.isUserGuideEnabled())
                 .payrollEnabled(source.isPayrollEnabled())
                 .mcpEnabled(source.isMcpEnabled())
                 .takeawayAutoPrintKotOnSettle(source.isTakeawayAutoPrintKotOnSettle())
@@ -510,6 +512,7 @@ public class SystemConfigurationService {
                 .customerAgeEnabled(entity.isCustomerAgeEnabled())
                 .posProductListingEnabled(entity.isPosProductListingEnabled())
                 .discountEnabled(entity.isDiscountEnabled())
+                .userGuideEnabled(entity.isUserGuideEnabled())
                 .barcodeScannerEnabled(isFeatureEnabled(entity.getClientId(), orgId, ModuleName.BARCODE_SCANNER, entity.isBarcodeScannerEnabled()))
                 .payrollEnabled(entity.isPayrollEnabled())
                 .mcpEnabled(MCP_AVAILABLE && entity.isMcpEnabled())
@@ -601,6 +604,7 @@ public class SystemConfigurationService {
         entity.setPosProductListingEnabled(dto.isPosProductListingEnabled());
         entity.setDiscountEnabled(dto.isDiscountEnabled());
         entity.setBarcodeScannerEnabled(dto.isBarcodeScannerEnabled());
+        entity.setUserGuideEnabled(dto.isUserGuideEnabled());
         entity.setPayrollEnabled(dto.isPayrollEnabled());
         entity.setMcpEnabled(MCP_AVAILABLE && dto.isMcpEnabled());
         entity.setTakeawayAutoPrintKotOnSettle(dto.isTakeawayAutoPrintKotOnSettle());

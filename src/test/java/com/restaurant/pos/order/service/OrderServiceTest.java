@@ -465,6 +465,103 @@ class OrderServiceTest {
                                 eq("Invoice amount corrected after discount/roundoff"));
         }
 
+        private Order settleOrderWithLines(List<com.restaurant.pos.order.domain.OrderLine> lines,
+                        String storedOrderDiscountType, BigDecimal storedOrderDiscountValue,
+                        BigDecimal requestedDiscount, BigDecimal amountPaid) {
+                UUID orderId = UUID.randomUUID();
+                Order order = Order.builder()
+                                .id(orderId)
+                                .orderNo("SO-1")
+                                .orderType(OrderType.SALE)
+                                .orderStatus("KITCHEN")
+                                .paymentStatus("PENDING")
+                                .orderDiscountType(storedOrderDiscountType)
+                                .orderDiscountValue(storedOrderDiscountValue)
+                                .lines(new java.util.ArrayList<>(lines))
+                                .build();
+                lines.forEach(l -> l.setOrder(order));
+                order.setClientId(clientId);
+                order.setOrgId(orgId);
+
+                when(orderRepository.findByIdAndClientIdAndOrgId(orderId, clientId, orgId))
+                                .thenReturn(Optional.of(order));
+                when(orderRepository.save(any(Order.class))).thenAnswer(invocation -> invocation.getArgument(0));
+                Invoice invoice = Invoice.builder()
+                                .id(UUID.randomUUID())
+                                .orderId(orderId)
+                                .invoiceNo("INV-1")
+                                .status("UNPAID")
+                                .docStatus("COMPLETED")
+                                .isPaid(false)
+                                .totalAmount(BigDecimal.ZERO)
+                                .amountDue(BigDecimal.ZERO)
+                                .build();
+                invoice.setClientId(clientId);
+                invoice.setOrgId(orgId);
+                when(invoiceRepository.findByOrderId(orderId)).thenReturn(List.of(invoice));
+                when(invoiceRepository.save(any(Invoice.class))).thenAnswer(invocation -> invocation.getArgument(0));
+                when(sequenceService.generateNextSequence(DocumentType.INBOUND_PAYMENT)).thenReturn("PAY-1");
+                when(paymentRepository.save(any(Payment.class))).thenAnswer(invocation -> invocation.getArgument(0));
+                when(customerRepository.findByClientIdAndOrderLink(eq(clientId), any(), any())).thenReturn(List.of());
+
+                OrderSettleRequest request = new OrderSettleRequest();
+                request.setPaymentMethod("CASH");
+                request.setDiscountAmount(requestedDiscount);
+                request.setAmountPaid(amountPaid);
+                return orderService.settleOrder(orderId, request);
+        }
+
+        private com.restaurant.pos.order.domain.OrderLine saleLine(String unitPrice, String taxRate,
+                        com.restaurant.pos.order.domain.TaxType taxType, boolean packaged) {
+                return com.restaurant.pos.order.domain.OrderLine.builder()
+                                .id(UUID.randomUUID())
+                                .productId(UUID.randomUUID())
+                                .quantity(BigDecimal.ONE)
+                                .unitPrice(new BigDecimal(unitPrice))
+                                .taxRate(new BigDecimal(taxRate))
+                                .taxType(taxType)
+                                .isPackagedGood(packaged)
+                                .isactive("Y")
+                                .build();
+        }
+
+        @Test
+        void settleOrder_exclusiveFivePercent_faceDiscountRequestKeepsInvoiceAtPaidAmount() {
+                // 100 net + 5%; the POS asks to settle with a 10.50 customer-visible discount (10.00 pre-tax).
+                // Regression: 10.50 was taken off the pre-tax price → invoice 93.98 ≠ amount_paid 94.50.
+                Order settled = settleOrderWithLines(
+                                List.of(saleLine("100.00", "5.00", com.restaurant.pos.order.domain.TaxType.EXCLUSIVE, false)),
+                                null, null, new BigDecimal("10.50"), new BigDecimal("94.50"));
+
+                assertThat(settled.getTotalDiscountAmount()).isEqualByComparingTo("10.50");
+                assertThat(settled.getTotalTaxAmount()).isEqualByComparingTo("4.50");
+                assertThat(settled.getGrandTotal()).isEqualByComparingTo("94.50");
+        }
+
+        @Test
+        void settleOrder_mixedPackagedAndNormal_faceDiscountRequestMatchesPaidAmount() {
+                // Normal 100 @5% EXCLUSIVE + packaged 1000 @9% INCLUSIVE, 10.00 entered as the order discount.
+                // Customer-visible discount = 0.96 + 9.09 = 10.05; payable 1094.95.
+                Order settled = settleOrderWithLines(
+                                List.of(saleLine("100.00", "5.00", com.restaurant.pos.order.domain.TaxType.EXCLUSIVE, false),
+                                                saleLine("1000.00", "9.00", com.restaurant.pos.order.domain.TaxType.INCLUSIVE, true)),
+                                null, null, new BigDecimal("10.05"), new BigDecimal("1094.95"));
+
+                assertThat(settled.getTotalDiscountAmount()).isEqualByComparingTo("10.05");
+                assertThat(settled.getGrandTotal()).isEqualByComparingTo("1094.95");
+        }
+
+        @Test
+        void settleOrder_keepsStoredAmountDiscountWhenItReproducesRequestedTotal() {
+                Order settled = settleOrderWithLines(
+                                List.of(saleLine("100.00", "5.00", com.restaurant.pos.order.domain.TaxType.EXCLUSIVE, false),
+                                                saleLine("1000.00", "9.00", com.restaurant.pos.order.domain.TaxType.INCLUSIVE, true)),
+                                "AMOUNT", new BigDecimal("10.00"), new BigDecimal("10.05"), new BigDecimal("1094.95"));
+
+                assertThat(settled.getOrderDiscountValue()).isEqualByComparingTo("10.00");
+                assertThat(settled.getGrandTotal()).isEqualByComparingTo("1094.95");
+        }
+
         @Test
         void settleOrderWithRoundOffSucceeds() {
                 UUID orderId = UUID.randomUUID();
