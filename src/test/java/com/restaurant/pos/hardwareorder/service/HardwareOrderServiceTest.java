@@ -16,6 +16,7 @@ import com.restaurant.pos.hardwareorder.dto.CustomerDetailsDto;
 import com.restaurant.pos.hardwareorder.dto.VerifyHardwareOrderRequest;
 import com.restaurant.pos.hardwareorder.repository.HardwareOrderRepository;
 import com.restaurant.pos.payment.dto.RazorpayOrderResponse;
+import com.restaurant.pos.payment.service.MetaCapiService;
 import com.restaurant.pos.payment.service.RazorpayService;
 import com.restaurant.pos.product.service.DefaultUomService;
 import com.restaurant.pos.purchasing.service.DefaultCurrencyService;
@@ -45,6 +46,7 @@ class HardwareOrderServiceTest {
     private DefaultUomService defaultUomService;
     private DefaultCurrencyService defaultCurrencyService;
     private PasswordEncoder passwordEncoder;
+    private MetaCapiService metaCapiService;
     private HardwareOrderService service;
 
     @BeforeEach
@@ -60,6 +62,7 @@ class HardwareOrderServiceTest {
         defaultUomService = mock(DefaultUomService.class);
         defaultCurrencyService = mock(DefaultCurrencyService.class);
         passwordEncoder = mock(PasswordEncoder.class);
+        metaCapiService = mock(MetaCapiService.class);
 
         when(passwordEncoder.encode(anyString())).thenReturn("encoded-pw");
         when(hardwareOrderRepository.save(any(HardwareOrder.class))).thenAnswer(inv -> inv.getArgument(0));
@@ -75,7 +78,8 @@ class HardwareOrderServiceTest {
                 authService,
                 defaultUomService,
                 defaultCurrencyService,
-                passwordEncoder
+                passwordEncoder,
+                metaCapiService
         );
     }
 

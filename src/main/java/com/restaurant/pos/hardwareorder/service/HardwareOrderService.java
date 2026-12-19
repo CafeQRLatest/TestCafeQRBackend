@@ -18,6 +18,7 @@ import com.restaurant.pos.hardwareorder.dto.CustomerDetailsDto;
 import com.restaurant.pos.hardwareorder.dto.VerifyHardwareOrderRequest;
 import com.restaurant.pos.hardwareorder.repository.HardwareOrderRepository;
 import com.restaurant.pos.payment.dto.RazorpayOrderResponse;
+import com.restaurant.pos.payment.service.MetaCapiService;
 import com.restaurant.pos.payment.service.RazorpayService;
 import com.restaurant.pos.product.service.DefaultUomService;
 import com.restaurant.pos.purchasing.service.DefaultCurrencyService;
@@ -53,6 +54,7 @@ public class HardwareOrderService {
     private final DefaultUomService defaultUomService;
     private final DefaultCurrencyService defaultCurrencyService;
     private final PasswordEncoder passwordEncoder;
+    private final MetaCapiService metaCapiService;
 
     private record PlanSpec(String planName, long inrPaise, long usdCents) {
         long amountFor(String currency) {
@@ -266,6 +268,7 @@ public class HardwareOrderService {
                 savedOrder.getRazorpayOrderId(), provisionedClientId);
 
         notifyAdminOfNewOrder(savedOrder);
+        metaCapiService.sendPurchaseAsync(savedOrder);
         return toPaymentResult(savedOrder);
     }
 
