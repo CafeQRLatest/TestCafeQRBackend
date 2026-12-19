@@ -170,4 +170,7 @@ public interface ProductRepository extends JpaRepository<Product, UUID> {
 
     @Query("SELECT p.clientId AS clientId, COUNT(p.id) AS count FROM Product p WHERE p.clientId IS NOT NULL AND (p.isActive IS NULL OR p.isActive = true) GROUP BY p.clientId")
     List<ClientCountProjection> countActiveProductsPerClient();
+
+    @Query("SELECT p.clientId AS clientId, COUNT(p.id) AS count FROM Product p WHERE p.clientId IS NOT NULL AND (p.isActive IS NULL OR p.isActive = true) AND (p.isIngredient IS NULL OR p.isIngredient = false) GROUP BY p.clientId")
+    List<ClientCountProjection> countActiveMenuProductsPerClient();
 }

@@ -88,6 +88,14 @@ public class HardwareOrder {
     private long amountPaise;
 
     @Builder.Default
+    @Column(name = "recurring_amount_paise", nullable = false)
+    private long recurringAmountPaise = 0L;
+
+    @Builder.Default
+    @Column(name = "one_time_amount_paise", nullable = false)
+    private long oneTimeAmountPaise = 0L;
+
+    @Builder.Default
     @Column(name = "currency")
     private String currency = "INR";
 

@@ -36,6 +36,14 @@ public class ClientSubscriptionModule {
     @Column(name = "auto_renew", nullable = false)
     private boolean autoRenew = true;
 
+    @Builder.Default
+    @com.fasterxml.jackson.annotation.JsonProperty("isComplimentary")
+    @Column(name = "is_complimentary", nullable = false)
+    private boolean isComplimentary = false;
+
+    @Column(name = "annual_price_paise")
+    private Long annualPricePaise;
+
     @Column(name = "expiry_date", nullable = false)
     private LocalDateTime expiryDate;
 

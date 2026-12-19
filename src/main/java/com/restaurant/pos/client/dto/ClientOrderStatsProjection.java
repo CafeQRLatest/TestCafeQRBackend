@@ -1,6 +1,7 @@
 package com.restaurant.pos.client.dto;
 
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.UUID;
 
@@ -9,4 +10,5 @@ public interface ClientOrderStatsProjection {
     Long getOrderCount();
     BigDecimal getTotalGmv();
     LocalDateTime getLastOrderAt();
+    Instant getLastOrderDate();
 }

@@ -57,6 +57,24 @@ public class Client extends AuditableEntity {
     private String posType; 
     private LocalDateTime subscriptionExpiryDate;
 
+    @Builder.Default
+    @Column(name = "account_type", length = 30, nullable = false)
+    private String accountType = "UNPAID";
+
+    @Builder.Default
+    @com.fasterxml.jackson.annotation.JsonProperty("isInternalTest")
+    @Column(name = "is_internal_test", nullable = false)
+    private boolean isInternalTest = false;
+
+    @Column(name = "contracted_annual_value_paise")
+    private Long contractedAnnualValuePaise;
+
+    @Column(name = "churned_at")
+    private LocalDateTime churnedAt;
+
+    @Column(name = "cancellation_reason", length = 255)
+    private String cancellationReason;
+
     @Column(columnDefinition = "TEXT")
     private String logoUrl;
     @Column(name = "banner_url", columnDefinition = "TEXT")
@@ -93,6 +111,9 @@ public class Client extends AuditableEntity {
 
     public String getCurrency() { return currency != null ? currency : "INR"; }
     public void setCurrency(String currency) { this.currency = currency; }
+
+    public String getAccountType() { return accountType != null ? accountType : "UNPAID"; }
+    public void setAccountType(String accountType) { this.accountType = accountType; }
 
     public boolean isActive() {
         return "Y".equalsIgnoreCase(isactive);

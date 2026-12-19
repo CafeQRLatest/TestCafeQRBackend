@@ -1,6 +1,7 @@
 package com.restaurant.pos.order.repository;
 
 import com.restaurant.pos.client.dto.ClientOrderStatsProjection;
+import com.restaurant.pos.client.dto.PlatformGmvCurrencyProjection;
 import com.restaurant.pos.order.domain.Order;
 import com.restaurant.pos.order.domain.OrderType;
 import org.springframework.data.jpa.repository.EntityGraph;
@@ -14,8 +15,10 @@ import org.springframework.data.domain.Slice;
 import org.springframework.stereotype.Repository;
 import org.springframework.data.repository.query.Param;
 
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
@@ -265,11 +268,38 @@ public interface OrderRepository extends JpaRepository<Order, UUID>, JpaSpecific
             SELECT o.clientId AS clientId,
                    COUNT(o.id) AS orderCount,
                    COALESCE(SUM(o.grandTotal), 0) AS totalGmv,
-                   MAX(o.createdAt) AS lastOrderAt
+                   MAX(o.createdAt) AS lastOrderAt,
+                   MAX(o.orderDate) AS lastOrderDate
             FROM Order o
+            JOIN Client c ON c.id = o.clientId
             WHERE o.orderType = com.restaurant.pos.order.domain.OrderType.SALE
               AND (o.isactive IS NULL OR o.isactive = 'Y')
-              AND (o.orderStatus IS NULL OR o.orderStatus <> 'MERGED')
+              AND UPPER(COALESCE(o.orderStatus, '')) IN ('COMPLETED', 'PAID', 'BILLED')
+              AND UPPER(COALESCE(o.orderStatus, '')) <> 'MERGED'
+              AND COALESCE(UPPER(o.paymentStatus), '') <> 'VOID'
+              AND o.orderNo NOT LIKE '%\\_VOID\\_%' ESCAPE '\\'
+              AND UPPER(COALESCE(c.accountType, 'UNPAID')) <> 'COMPANY_LEDGER'
+              AND (:includeTest = true OR c.isInternalTest = false)
+            GROUP BY o.clientId
+            """)
+    List<ClientOrderStatsProjection> aggregateClientOrderStats(@Param("includeTest") boolean includeTest);
+
+    @Query("""
+            SELECT o.clientId AS clientId,
+                   COUNT(o.id) AS orderCount,
+                   COALESCE(SUM(o.grandTotal), 0) AS totalGmv,
+                   MAX(o.createdAt) AS lastOrderAt,
+                   MAX(o.orderDate) AS lastOrderDate
+            FROM Order o
+            JOIN Client c ON c.id = o.clientId
+            WHERE o.orderType = com.restaurant.pos.order.domain.OrderType.SALE
+              AND (o.isactive IS NULL OR o.isactive = 'Y')
+              AND UPPER(COALESCE(o.orderStatus, '')) IN ('COMPLETED', 'PAID', 'BILLED')
+              AND UPPER(COALESCE(o.orderStatus, '')) <> 'MERGED'
+              AND COALESCE(UPPER(o.paymentStatus), '') <> 'VOID'
+              AND o.orderNo NOT LIKE '%\\_VOID\\_%' ESCAPE '\\'
+              AND UPPER(COALESCE(c.accountType, 'UNPAID')) <> 'COMPANY_LEDGER'
+              AND c.isInternalTest = false
             GROUP BY o.clientId
             """)
     List<ClientOrderStatsProjection> aggregateClientOrderStats();
@@ -277,29 +307,138 @@ public interface OrderRepository extends JpaRepository<Order, UUID>, JpaSpecific
     @Query("""
             SELECT COUNT(DISTINCT o.clientId)
             FROM Order o
+            JOIN Client c ON c.id = o.clientId
             WHERE o.orderType = com.restaurant.pos.order.domain.OrderType.SALE
               AND (o.isactive IS NULL OR o.isactive = 'Y')
-              AND o.createdAt >= :since
+              AND UPPER(COALESCE(o.orderStatus, '')) IN ('COMPLETED', 'PAID', 'BILLED')
+              AND UPPER(COALESCE(o.orderStatus, '')) <> 'MERGED'
+              AND COALESCE(UPPER(o.paymentStatus), '') <> 'VOID'
+              AND o.orderNo NOT LIKE '%\\_VOID\\_%' ESCAPE '\\'
+              AND UPPER(COALESCE(c.accountType, 'UNPAID')) <> 'COMPANY_LEDGER'
+              AND (:includeTest = true OR c.isInternalTest = false)
+              AND o.orderDate >= :since
             """)
-    long countActiveClientsSince(@Param("since") LocalDateTime since);
+    long countActiveClientsSince(@Param("since") Instant since, @Param("includeTest") boolean includeTest);
+
+    default long countActiveClientsSince(LocalDateTime since) {
+        Instant instant = since != null ? since.atZone(ZoneId.systemDefault()).toInstant() : Instant.EPOCH;
+        return countActiveClientsSince(instant, false);
+    }
 
     @Query("""
             SELECT COUNT(o.id)
             FROM Order o
+            JOIN Client c ON c.id = o.clientId
             WHERE o.orderType = com.restaurant.pos.order.domain.OrderType.SALE
               AND (o.isactive IS NULL OR o.isactive = 'Y')
-              AND (o.orderStatus IS NULL OR o.orderStatus <> 'MERGED')
+              AND UPPER(COALESCE(o.orderStatus, '')) IN ('COMPLETED', 'PAID', 'BILLED')
+              AND UPPER(COALESCE(o.orderStatus, '')) <> 'MERGED'
+              AND COALESCE(UPPER(o.paymentStatus), '') <> 'VOID'
+              AND o.orderNo NOT LIKE '%\\_VOID\\_%' ESCAPE '\\'
+              AND UPPER(COALESCE(c.accountType, 'UNPAID')) <> 'COMPANY_LEDGER'
+              AND (:includeTest = true OR c.isInternalTest = false)
+            """)
+    long countAllSaleOrders(@Param("includeTest") boolean includeTest);
+
+    @Query("""
+            SELECT COUNT(o.id)
+            FROM Order o
+            JOIN Client c ON c.id = o.clientId
+            WHERE o.orderType = com.restaurant.pos.order.domain.OrderType.SALE
+              AND (o.isactive IS NULL OR o.isactive = 'Y')
+              AND UPPER(COALESCE(o.orderStatus, '')) IN ('COMPLETED', 'PAID', 'BILLED')
+              AND UPPER(COALESCE(o.orderStatus, '')) <> 'MERGED'
+              AND COALESCE(UPPER(o.paymentStatus), '') <> 'VOID'
+              AND o.orderNo NOT LIKE '%\\_VOID\\_%' ESCAPE '\\'
+              AND UPPER(COALESCE(c.accountType, 'UNPAID')) <> 'COMPANY_LEDGER'
+              AND c.isInternalTest = false
             """)
     long countAllSaleOrders();
 
     @Query("""
             SELECT COALESCE(SUM(o.grandTotal), 0)
             FROM Order o
+            JOIN Client c ON c.id = o.clientId
             WHERE o.orderType = com.restaurant.pos.order.domain.OrderType.SALE
               AND (o.isactive IS NULL OR o.isactive = 'Y')
-              AND (o.orderStatus IS NULL OR o.orderStatus <> 'MERGED')
+              AND UPPER(COALESCE(o.orderStatus, '')) IN ('COMPLETED', 'PAID', 'BILLED')
+              AND UPPER(COALESCE(o.orderStatus, '')) <> 'MERGED'
+              AND COALESCE(UPPER(o.paymentStatus), '') <> 'VOID'
+              AND o.orderNo NOT LIKE '%\\_VOID\\_%' ESCAPE '\\'
+              AND UPPER(COALESCE(c.accountType, 'UNPAID')) <> 'COMPANY_LEDGER'
+              AND (:includeTest = true OR c.isInternalTest = false)
             """)
-    java.math.BigDecimal sumPlatformGmv();
+    BigDecimal sumPlatformGmv(@Param("includeTest") boolean includeTest);
+
+    @Query("""
+            SELECT COALESCE(SUM(o.grandTotal), 0)
+            FROM Order o
+            JOIN Client c ON c.id = o.clientId
+            WHERE o.orderType = com.restaurant.pos.order.domain.OrderType.SALE
+              AND (o.isactive IS NULL OR o.isactive = 'Y')
+              AND UPPER(COALESCE(o.orderStatus, '')) IN ('COMPLETED', 'PAID', 'BILLED')
+              AND UPPER(COALESCE(o.orderStatus, '')) <> 'MERGED'
+              AND COALESCE(UPPER(o.paymentStatus), '') <> 'VOID'
+              AND o.orderNo NOT LIKE '%\\_VOID\\_%' ESCAPE '\\'
+              AND UPPER(COALESCE(c.accountType, 'UNPAID')) <> 'COMPANY_LEDGER'
+              AND c.isInternalTest = false
+            """)
+    BigDecimal sumPlatformGmv();
+
+    @Query("""
+            SELECT UPPER(COALESCE(NULLIF(TRIM(cur.code), ''), NULLIF(TRIM(c.currency), ''), 'INR')) AS currency,
+                   COALESCE(SUM(o.grandTotal), 0) AS totalGmv,
+                   COUNT(o.id) AS orderCount
+            FROM Order o
+            JOIN Client c ON c.id = o.clientId
+            LEFT JOIN Currency cur ON cur.id = o.currencyId
+            WHERE o.orderType = com.restaurant.pos.order.domain.OrderType.SALE
+              AND (o.isactive IS NULL OR o.isactive = 'Y')
+              AND UPPER(COALESCE(o.orderStatus, '')) IN ('COMPLETED', 'PAID', 'BILLED')
+              AND UPPER(COALESCE(o.orderStatus, '')) <> 'MERGED'
+              AND COALESCE(UPPER(o.paymentStatus), '') <> 'VOID'
+              AND o.orderNo NOT LIKE '%\\_VOID\\_%' ESCAPE '\\'
+              AND UPPER(COALESCE(c.accountType, 'UNPAID')) <> 'COMPANY_LEDGER'
+              AND (:includeTest = true OR c.isInternalTest = false)
+            GROUP BY UPPER(COALESCE(NULLIF(TRIM(cur.code), ''), NULLIF(TRIM(c.currency), ''), 'INR'))
+            ORDER BY COALESCE(SUM(o.grandTotal), 0) DESC
+            """)
+    List<PlatformGmvCurrencyProjection> sumPlatformGmvByCurrency(@Param("includeTest") boolean includeTest);
+
+    @Query("""
+            SELECT COUNT(c.id)
+            FROM Client c
+            WHERE UPPER(COALESCE(c.accountType, 'UNPAID')) <> 'COMPANY_LEDGER'
+              AND (:includeTest = true OR c.isInternalTest = false)
+              AND (
+                  SELECT COUNT(o.id)
+                  FROM Order o
+                  WHERE o.clientId = c.id
+                    AND o.orderType = com.restaurant.pos.order.domain.OrderType.SALE
+                    AND (o.isactive IS NULL OR o.isactive = 'Y')
+                    AND UPPER(COALESCE(o.orderStatus, '')) IN ('COMPLETED', 'PAID', 'BILLED')
+                    AND UPPER(COALESCE(o.orderStatus, '')) <> 'MERGED'
+                    AND COALESCE(UPPER(o.paymentStatus), '') <> 'VOID'
+                    AND o.orderNo NOT LIKE '%\\_VOID\\_%' ESCAPE '\\'
+              ) >= :minOrders
+            """)
+    long countClientsWithMinSettledOrders(@Param("minOrders") long minOrders, @Param("includeTest") boolean includeTest);
+
+    @Query("""
+            SELECT COUNT(o.id)
+            FROM Order o
+            JOIN Client c ON c.id = o.clientId
+            WHERE o.orderType = com.restaurant.pos.order.domain.OrderType.SALE
+              AND UPPER(COALESCE(c.accountType, 'UNPAID')) <> 'COMPANY_LEDGER'
+              AND (:includeTest = true OR c.isInternalTest = false)
+              AND NOT (
+                  (o.isactive IS NULL OR o.isactive = 'Y')
+                  AND UPPER(COALESCE(o.orderStatus, '')) IN ('COMPLETED', 'PAID', 'BILLED')
+                  AND COALESCE(UPPER(o.paymentStatus), '') <> 'VOID'
+                  AND o.orderNo NOT LIKE '%\\_VOID\\_%' ESCAPE '\\'
+              )
+            """)
+    long countExcludedNonSettledOrders(@Param("includeTest") boolean includeTest);
 
 }
 

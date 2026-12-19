@@ -84,6 +84,14 @@ public class Organization extends AuditableEntity {
     private String subscriptionStatus;
     private java.time.LocalDateTime subscriptionExpiryDate;
 
+    @Column(name = "contracted_annual_value_paise")
+    private Long contractedAnnualValuePaise;
+
+    @Builder.Default
+    @com.fasterxml.jackson.annotation.JsonProperty("isComplimentary")
+    @Column(name = "is_complimentary", nullable = false)
+    private boolean isComplimentary = false;
+
     public boolean isActive() {
         return "Y".equalsIgnoreCase(isactive);
     }
