@@ -14,7 +14,10 @@ import java.util.Set;
 public final class DemoTokenPolicy {
 
     private static final Set<String> READ_ONLY_METHODS = Set.of("GET", "HEAD");
-    private static final Set<String> SAFE_AUTH_POSTS = Set.of("/api/v1/auth/logout");
+    private static final Set<String> SAFE_AUTH_POSTS = Set.of(
+            "/api/v1/auth/logout",
+            "/api/v1/auth/demo-session"
+    );
     private static final Set<String> SAFE_USER_GETS = Set.of("/api/v1/users/me", "/api/v1/users/menus");
     private static final Set<String> SAFE_ROLE_GETS = Set.of(
             "/api/v1/roles",

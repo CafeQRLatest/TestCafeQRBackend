@@ -78,6 +78,7 @@ class DemoScopedTokenFilterTest {
                 {"GET", "/api/v1/organizations"},
                 {"GET", "/api/v1/subscription/status"},
                 {"POST", "/api/v1/auth/logout"},
+                {"POST", "/api/v1/auth/demo-session"},
         };
         for (String[] pair : allowed) {
             MockFilterChain chain = new MockFilterChain();
