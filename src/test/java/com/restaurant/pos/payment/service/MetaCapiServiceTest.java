@@ -74,4 +74,61 @@ class MetaCapiServiceTest {
         service.sendPurchase(HardwareOrder.builder().razorpayOrderId("order_1").build());
         verifyNoInteractions(client);
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void normalizesPhonesForIndiaAndAbroadAndIncludesUnhashedMatchIds() {
+        HttpClient client = mock(HttpClient.class);
+        MetaCapiService service = new MetaCapiService(new ObjectMapper(), client);
+        ReflectionTestUtils.setField(service, "accessToken", "test-token");
+
+        HardwareOrder bareIndia = HardwareOrder.builder()
+                .customerPhone("9876543210")
+                .currency("INR")
+                .amountPaise(249900L)
+                .razorpayOrderId("order_IN1")
+                .build();
+        HardwareOrder e164India = HardwareOrder.builder()
+                .customerPhone("+91 98765 43210")
+                .currency("INR")
+                .amountPaise(249900L)
+                .razorpayOrderId("order_IN2")
+                .build();
+        HardwareOrder abroadUae = HardwareOrder.builder()
+                .customerPhone("+971 50 123 4567")
+                .currency("USD")
+                .amountPaise(3200L)
+                .razorpayOrderId("order_AE1")
+                .build();
+
+        Map<String, Object> bareData = ((List<Map<String, Object>>) service
+                .buildPurchasePayload(bareIndia, 1734600000L, "fb.1.123.456", "fb.1.123.abc", "203.0.113.5", "Mozilla/5.0")
+                .get("data")).get(0);
+        Map<String, Object> e164Data = ((List<Map<String, Object>>) service
+                .buildPurchasePayload(e164India, 1734600000L)
+                .get("data")).get(0);
+        Map<String, Object> uaeData = ((List<Map<String, Object>>) service
+                .buildPurchasePayload(abroadUae, 1734600000L)
+                .get("data")).get(0);
+
+        Map<String, Object> bareUser = (Map<String, Object>) bareData.get("user_data");
+        Map<String, Object> e164User = (Map<String, Object>) e164Data.get("user_data");
+        Map<String, Object> uaeUser = (Map<String, Object>) uaeData.get("user_data");
+
+        assertThat(bareUser.get("ph")).isEqualTo(e164User.get("ph"));
+        String expectedUaeHash;
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest("971501234567".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            expectedUaeHash = java.util.HexFormat.of().formatHex(digest);
+        } catch (Exception ex) {
+            throw new IllegalStateException(ex);
+        }
+        assertThat(uaeUser.get("ph")).isEqualTo(List.of(expectedUaeHash));
+        assertThat(bareUser)
+                .containsEntry("fbp", "fb.1.123.456")
+                .containsEntry("fbc", "fb.1.123.abc")
+                .containsEntry("client_ip_address", "203.0.113.5")
+                .containsEntry("client_user_agent", "Mozilla/5.0");
+    }
 }

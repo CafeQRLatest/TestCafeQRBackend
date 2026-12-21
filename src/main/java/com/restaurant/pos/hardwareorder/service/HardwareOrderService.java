@@ -150,6 +150,11 @@ public class HardwareOrderService {
 
     @Transactional
     public Map<String, Object> verifyPayment(VerifyHardwareOrderRequest request) {
+        return verifyPayment(request, null, null);
+    }
+
+    @Transactional
+    public Map<String, Object> verifyPayment(VerifyHardwareOrderRequest request, String clientIp, String userAgent) {
         if (request == null || isBlank(request.getRazorpayOrderId()) || isBlank(request.getRazorpayPaymentId())) {
             throw new BusinessException("Missing payment verification details");
         }
@@ -165,7 +170,12 @@ public class HardwareOrderService {
             throw new BusinessException("Invalid payment signature");
         }
 
-        return finalizePaidOrder(request.getRazorpayOrderId().trim(), request.getRazorpayPaymentId().trim(), request);
+        return finalizePaidOrder(
+                request.getRazorpayOrderId().trim(),
+                request.getRazorpayPaymentId().trim(),
+                request,
+                clientIp,
+                userAgent);
     }
 
     @Transactional
@@ -173,7 +183,7 @@ public class HardwareOrderService {
         if (isBlank(razorpayOrderId) || isBlank(razorpayPaymentId)) {
             return;
         }
-        finalizePaidOrder(razorpayOrderId.trim(), razorpayPaymentId.trim(), null);
+        finalizePaidOrder(razorpayOrderId.trim(), razorpayPaymentId.trim(), null, null, null);
     }
 
     @Transactional(readOnly = true)
@@ -200,7 +210,9 @@ public class HardwareOrderService {
     private Map<String, Object> finalizePaidOrder(
             String razorpayOrderId,
             String razorpayPaymentId,
-            VerifyHardwareOrderRequest fallbackRequest) {
+            VerifyHardwareOrderRequest fallbackRequest,
+            String clientIp,
+            String userAgent) {
 
         Optional<HardwareOrder> existingByOrderOpt = hardwareOrderRepository.findByRazorpayOrderIdForUpdate(razorpayOrderId);
         Optional<HardwareOrder> existingByPaymentOpt = hardwareOrderRepository.findByRazorpayPaymentId(razorpayPaymentId);
@@ -268,7 +280,9 @@ public class HardwareOrderService {
                 savedOrder.getRazorpayOrderId(), provisionedClientId);
 
         notifyAdminOfNewOrder(savedOrder);
-        metaCapiService.sendPurchaseAsync(savedOrder);
+        String fbp = fallbackRequest != null ? fallbackRequest.getFbp() : null;
+        String fbc = fallbackRequest != null ? fallbackRequest.getFbc() : null;
+        metaCapiService.sendPurchaseAsync(savedOrder, fbp, fbc, clientIp, userAgent);
         return toPaymentResult(savedOrder);
     }
 
