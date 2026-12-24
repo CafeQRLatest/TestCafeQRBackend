@@ -164,6 +164,9 @@ public class OrderResponseDto {
     @Schema(description = "Round-off adjustment applied at settlement")
     private BigDecimal roundOffAmount;
 
+    @Schema(description = "Supplier bill round-off amount persisted on purchase orders")
+    private BigDecimal billRoundOff;
+
     @Schema(description = "Loyalty points redeemed on this order")
     private Integer redeemPoints;
 

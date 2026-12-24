@@ -170,15 +170,17 @@ public class PurchasingService {
     @CacheEvict(value = "vendors_v1", allEntries = true)
     public Vendor updateVendor(UUID id, Vendor updates) {
         Vendor existing = getVendor(id);
-        existing.setName(updates.getName());
-        existing.setContactPerson(updates.getContactPerson());
-        existing.setPhone(updates.getPhone());
-        existing.setEmail(updates.getEmail());
-        existing.setAddress(updates.getAddress());
-        existing.setGstin(updates.getGstin());
-        existing.setOpeningBalance(updates.getOpeningBalance());
-        existing.setCreditLimit(updates.getCreditLimit());
-        existing.setPricelistId(updates.getPricelistId());
+        if (updates.getName() != null && !updates.getName().isBlank()) {
+            existing.setName(updates.getName());
+        }
+        if (updates.getContactPerson() != null) existing.setContactPerson(updates.getContactPerson());
+        if (updates.getPhone() != null) existing.setPhone(updates.getPhone());
+        if (updates.getEmail() != null) existing.setEmail(updates.getEmail());
+        if (updates.getAddress() != null) existing.setAddress(updates.getAddress());
+        if (updates.getGstin() != null) existing.setGstin(updates.getGstin());
+        if (updates.getOpeningBalance() != null) existing.setOpeningBalance(updates.getOpeningBalance());
+        if (updates.getCreditLimit() != null) existing.setCreditLimit(updates.getCreditLimit());
+        if (updates.getPricelistId() != null) existing.setPricelistId(updates.getPricelistId());
         // A payload without a status (e.g. a details-only edit) must not silently reactivate
         // or clear the flag; only an explicit value changes it.
         String status = normalizeActiveFlag(updates.getIsactive());

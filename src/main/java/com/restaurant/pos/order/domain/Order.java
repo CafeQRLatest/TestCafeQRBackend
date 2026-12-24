@@ -207,6 +207,11 @@ public class Order extends BaseEntity {
     @Column(name = "grand_total", precision = 15, scale = 2)
     private BigDecimal grandTotal = BigDecimal.ZERO;
 
+    /** Supplier bill round-off for PURCHASE orders (persisted separately from sales payment round-off). */
+    @Builder.Default
+    @Column(name = "bill_round_off", precision = 15, scale = 2)
+    private BigDecimal billRoundOff = BigDecimal.ZERO;
+
     // ─────────────────────────────────────────────────────────────
     // GST Discount Engine Fields (V1_110 migration)
     // NOTE: round_off_amount is intentionally NOT here — it lives

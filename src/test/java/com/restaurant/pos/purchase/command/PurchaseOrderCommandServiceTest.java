@@ -147,6 +147,52 @@ class PurchaseOrderCommandServiceTest {
         verify(orderRepository).save(any(Order.class));
     }
 
+    @Test
+    void recalculatesExactBillTotalWithBillRoundOffAndFourDecimalUnitPrice() {
+        PurchaseOrder po = purchase(null, "FTX-B2B/94", false);
+        po.setBillRoundOff(new BigDecimal("0.02"));
+        OrderLine line = new OrderLine();
+        line.setProductId(UUID.randomUUID());
+        line.setQuantity(new BigDecimal("12"));
+        line.setUnitPrice(new BigDecimal("22.4952"));
+        line.setDiscountAmount(BigDecimal.ZERO);
+        line.setTaxAmount(new BigDecimal("13.50"));
+        po.setLines(List.of(line));
+        when(mapper.toEntity(any(CreatePurchaseOrderCommand.class))).thenReturn(po);
+
+        service.createPurchaseOrder(command(false, "FTX-B2B/94"), null);
+
+        // 12 * 22.4952 = 269.9424 -> 269.94 (not 270.00); + 13.50 tax = 283.44; + 0.02 billRoundOff = 283.46
+        assertThat(po.getTotalAmount()).isEqualByComparingTo("269.94");
+        assertThat(po.getTotalTaxAmount()).isEqualByComparingTo("13.50");
+        assertThat(po.getBillRoundOff()).isEqualByComparingTo("0.02");
+        assertThat(po.getGrandTotal()).isEqualByComparingTo("283.46");
+        assertThat(line.getUnitPriceExTax()).isEqualByComparingTo("22.4952");
+        assertThat(line.getLineTotal()).isEqualByComparingTo("283.44");
+    }
+
+    @Test
+    void ftxB2b94FullInvoicePersistsExactGrandTotal5836_94() {
+        PurchaseOrder po = purchase(null, "FTX-B2B/94", false);
+        po.setBillRoundOff(new BigDecimal("0.02"));
+        OrderLine l1 = new OrderLine();
+        l1.setProductId(UUID.randomUUID());
+        l1.setQuantity(new BigDecimal("108"));
+        l1.setUnitPrice(new BigDecimal("57.1885")); // 108 * 57.1885 = 6176.358 -> 6176.36
+        l1.setDiscountAmount(new BigDecimal("617.40"));
+        l1.setTaxAmount(new BigDecimal("277.96"));
+        po.setLines(List.of(l1));
+        when(mapper.toEntity(any(CreatePurchaseOrderCommand.class))).thenReturn(po);
+
+        service.createPurchaseOrder(command(false, "FTX-B2B/94"), null);
+
+        assertThat(po.getTotalAmount()).isEqualByComparingTo("6176.36");
+        assertThat(po.getTotalDiscountAmount()).isEqualByComparingTo("617.40");
+        assertThat(po.getTotalTaxAmount()).isEqualByComparingTo("277.96");
+        assertThat(po.getBillRoundOff()).isEqualByComparingTo("0.02");
+        assertThat(po.getGrandTotal()).isEqualByComparingTo("5836.94");
+    }
+
     private CreatePurchaseOrderCommand command(boolean received, String reference) {
         CreatePurchaseOrderCommand cmd = new CreatePurchaseOrderCommand();
         cmd.setVendorId(vendorId);

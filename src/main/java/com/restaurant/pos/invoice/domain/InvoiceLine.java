@@ -64,7 +64,7 @@ public class InvoiceLine {
     @Column(name = "uom_precision")
     private Integer uomPrecision = 0;
 
-    @Column(name = "unit_price", precision = 15, scale = 2, nullable = false)
+    @Column(name = "unit_price", precision = 15, scale = 4, nullable = false)
     private BigDecimal unitPrice;
 
     @Builder.Default

@@ -993,11 +993,26 @@ public class AccountingPostingService {
                         null, null, "Output tax");
             }
         } else if (type == InvoiceType.VENDOR_BILL) {
-            addLine(lines, dp, defaultsService.resolveAccount(AccountingDefaultsService.INVENTORY_ASSET), base, BigDecimal.ZERO,
+            BigDecimal rawRoundOff = invoice.getRoundOffAmount() != null && invoice.getRoundOffAmount().signum() != 0
+                    ? invoice.getRoundOffAmount()
+                    : (order != null && order.getBillRoundOff() != null ? order.getBillRoundOff() : BigDecimal.ZERO);
+            BigDecimal roundOff = money(rawRoundOff, dp);
+            if (roundOff.signum() != 0 && base.subtract(roundOff).signum() < 0) {
+                roundOff = BigDecimal.ZERO.setScale(dp, RoundingMode.HALF_UP);
+            }
+            BigDecimal inventoryBase = base.subtract(roundOff);
+            addLine(lines, dp, defaultsService.resolveAccount(AccountingDefaultsService.INVENTORY_ASSET), inventoryBase, BigDecimal.ZERO,
                     null, null, "Purchase inventory");
             if (tax.compareTo(BigDecimal.ZERO) > 0) {
                 addLine(lines, dp, defaultsService.resolveAccount(AccountingDefaultsService.INPUT_TAX), tax, BigDecimal.ZERO,
                         null, null, "Input tax");
+            }
+            if (roundOff.signum() > 0) {
+                addLine(lines, dp, defaultsService.resolveAccount(AccountingDefaultsService.ROUND_OFF), roundOff, BigDecimal.ZERO,
+                        null, null, "Round off (supplier bill rounded up)");
+            } else if (roundOff.signum() < 0) {
+                addLine(lines, dp, defaultsService.resolveAccount(AccountingDefaultsService.ROUND_OFF), BigDecimal.ZERO, roundOff.negate(),
+                        null, null, "Round off (supplier bill rounded down)");
             }
             addLine(lines, dp, defaultsService.resolveAccount(AccountingDefaultsService.ACCOUNTS_PAYABLE), BigDecimal.ZERO, total,
                     PartyType.VENDOR, invoice.getVendorId(), "Vendor payable");

@@ -56,6 +56,9 @@ public class UpdatePurchaseOrderCommand {
     @Schema(description = "Pre-calculated total discount amount", example = "0.00")
     private BigDecimal totalDiscountAmount;
 
+    @Schema(description = "Supplier bill round-off amount (positive or negative)", example = "0.02")
+    private BigDecimal billRoundOff;
+
     @Schema(description = "Grand total payable to vendor", example = "1180.00")
     private BigDecimal grandTotal;
 

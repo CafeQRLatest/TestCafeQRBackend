@@ -92,9 +92,11 @@ public final class PurchaseGstRegisterBuilder {
                 invoiceTax = invoiceTax.add(tax);
                 invoiceTaxable = invoiceTaxable.add(taxable(l, dp));
             }
+            BigDecimal effectiveRoundOff = o.getBillRoundOff() != null && o.getBillRoundOff().signum() != 0
+                    ? o.getBillRoundOff() : safe(o.getRoundOffAmount());
             if (lines.isEmpty()) {
                 invoiceTax = scale(safe(o.getTotalTaxAmount()), dp);
-                invoiceTaxable = scale(safe(o.getGrandTotal()).subtract(invoiceTax).subtract(safe(o.getRoundOffAmount())), dp);
+                invoiceTaxable = scale(safe(o.getGrandTotal()).subtract(invoiceTax).subtract(effectiveRoundOff), dp);
             }
 
             PurchaseGstRegisterRowDto.PurchaseGstRegisterRowDtoBuilder base = PurchaseGstRegisterRowDto.builder()
@@ -126,7 +128,7 @@ public final class PurchaseGstRegisterBuilder {
                     .invoiceValue(scale(safe(o.getGrandTotal()), dp))
                     .invoiceTaxableValue(invoiceTaxable)
                     .invoiceTotalTax(invoiceTax)
-                    .invoiceRoundOff(scale(safe(o.getRoundOffAmount()), dp));
+                    .invoiceRoundOff(scale(effectiveRoundOff, dp));
 
             if (lines.isEmpty()) {
                 rows.add(base

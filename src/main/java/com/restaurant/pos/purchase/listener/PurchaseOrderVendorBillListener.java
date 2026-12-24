@@ -74,9 +74,15 @@ public class PurchaseOrderVendorBillListener {
             vendorBill.setDocStatus("COMPLETED");
             vendorBill.setIsPaid(isPaid && !isCredit);
             vendorBill.setIsactive("Y");
+            BigDecimal billRoundOff = purchaseOrder.getBillRoundOff() != null ? purchaseOrder.getBillRoundOff() : BigDecimal.ZERO;
+            BigDecimal totalTax = purchaseOrder.getTotalTaxAmount() != null ? purchaseOrder.getTotalTaxAmount() : BigDecimal.ZERO;
+            BigDecimal totalDiscount = purchaseOrder.getTotalDiscountAmount() != null ? purchaseOrder.getTotalDiscountAmount() : BigDecimal.ZERO;
+            BigDecimal totalSub = purchaseOrder.getTotalAmount() != null ? purchaseOrder.getTotalAmount() : BigDecimal.ZERO;
             vendorBill.setGrossAmount(purchaseOrder.getGrandTotal());
-            vendorBill.setTotalTaxAmount(purchaseOrder.getTotalTaxAmount());
-            vendorBill.setTotalDiscountAmount(purchaseOrder.getTotalDiscountAmount());
+            vendorBill.setTotalTaxAmount(totalTax);
+            vendorBill.setTotalDiscountAmount(totalDiscount);
+            vendorBill.setRoundOffAmount(billRoundOff);
+            vendorBill.setTaxableAmount(totalSub.subtract(totalDiscount));
 
             if (vendorBill.getLines() == null) {
                 vendorBill.setLines(new ArrayList<>());
@@ -96,6 +102,10 @@ public class PurchaseOrderVendorBillListener {
                             .taxAmount(ol.getTaxAmount())
                             .discountAmount(ol.getDiscountAmount())
                             .lineTotal(ol.getLineTotal())
+                            .grossLineAmount(ol.getGrossLineAmount())
+                            .unitPriceExTax(ol.getUnitPriceExTax())
+                            .taxableAmount(ol.getTaxableAmount())
+                            .taxSnapshotRate(ol.getTaxSnapshotRate())
                             .unitOfMeasure(ol.getUnitOfMeasure())
                             .uomPrecision(ol.getUomPrecision())
                             .build();

@@ -58,6 +58,9 @@ public class PurchaseOrderSummaryDto {
     @Schema(description = "Order date and time")
     private Instant orderDate;
 
+    @Schema(description = "Supplier bill round-off amount")
+    private BigDecimal billRoundOff;
+
     @Schema(description = "Final grand total amount")
     private BigDecimal grandTotal;
 

@@ -28,6 +28,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -207,6 +208,7 @@ public class PurchaseOrderCommandService {
             if (command.getDescription() != null) existingEntity.setDescription(command.getDescription());
             if (command.getIsReceived() != null) existingEntity.setIsReceived(command.getIsReceived());
             if (command.getOrderDate() != null) existingEntity.setOrderDate(command.getOrderDate());
+            if (command.getBillRoundOff() != null) existingEntity.setBillRoundOff(command.getBillRoundOff());
 
             if (command.getLines() != null) {
                 Order updatedLinesEntity = purchaseOrderDtoMapper.toEntity(command);
@@ -314,6 +316,7 @@ public class PurchaseOrderCommandService {
         newPo.setDescription(command.getDescription() != null ? command.getDescription() : existingEntity.getDescription());
         newPo.setIsReceived(command.getIsReceived() != null ? command.getIsReceived() : existingEntity.getIsReceived());
         newPo.setOrderDate(command.getOrderDate() != null ? command.getOrderDate() : existingEntity.getOrderDate());
+        newPo.setBillRoundOff(command.getBillRoundOff() != null ? command.getBillRoundOff() : existingEntity.getBillRoundOff());
 
         String targetStatus = StringUtils.hasText(command.getOrderStatus()) ? command.getOrderStatus().toUpperCase() : existingEntity.getOrderStatus();
         if (OrderStatus.COMPLETED.name().equals(targetStatus)) {
@@ -602,13 +605,21 @@ public class PurchaseOrderCommandService {
         for (OrderLine line : order.getLines()) {
             BigDecimal qty = line.getQuantity() != null ? line.getQuantity() : BigDecimal.ZERO;
             BigDecimal price = line.getUnitPrice() != null ? line.getUnitPrice() : BigDecimal.ZERO;
-            BigDecimal lineGross = qty.multiply(price);
+            // Multiply full 4dp unit price before rounding line gross to currency scale (2dp DB column).
+            BigDecimal lineGross = qty.multiply(price).setScale(2, RoundingMode.HALF_UP);
 
-            BigDecimal discount = line.getDiscountAmount() != null ? line.getDiscountAmount() : BigDecimal.ZERO;
-            BigDecimal tax = line.getTaxAmount() != null ? line.getTaxAmount() : BigDecimal.ZERO;
-            BigDecimal lineTotal = lineGross.subtract(discount).add(tax);
+            BigDecimal discount = (line.getDiscountAmount() != null ? line.getDiscountAmount() : BigDecimal.ZERO)
+                    .setScale(2, RoundingMode.HALF_UP);
+            BigDecimal tax = (line.getTaxAmount() != null ? line.getTaxAmount() : BigDecimal.ZERO)
+                    .setScale(2, RoundingMode.HALF_UP);
+            BigDecimal taxable = lineGross.subtract(discount);
+            BigDecimal lineTotal = taxable.add(tax);
 
             line.setGrossLineAmount(lineGross);
+            line.setUnitPriceExTax(price.setScale(4, RoundingMode.HALF_UP));
+            line.setTaxableAmount(taxable);
+            line.setTaxAmount(tax);
+            line.setDiscountAmount(discount);
             line.setLineTotal(lineTotal);
 
             calculatedSubtotal = calculatedSubtotal.add(lineGross);
@@ -617,10 +628,13 @@ public class PurchaseOrderCommandService {
             calculatedGrandTotal = calculatedGrandTotal.add(lineTotal);
         }
 
+        BigDecimal billRoundOff = (order.getBillRoundOff() != null ? order.getBillRoundOff() : BigDecimal.ZERO)
+                .setScale(2, RoundingMode.HALF_UP);
+        order.setBillRoundOff(billRoundOff);
         order.setTotalAmount(calculatedSubtotal);
         order.setTotalTaxAmount(calculatedTax);
         order.setTotalDiscountAmount(calculatedDiscount);
-        order.setGrandTotal(calculatedGrandTotal);
+        order.setGrandTotal(calculatedGrandTotal.add(billRoundOff));
     }
 
     private void validatePurchaseOrder(Order order) {
@@ -682,6 +696,10 @@ public class PurchaseOrderCommandService {
         newLine.setTaxAmount(oldLine.getTaxAmount());
         newLine.setDiscountAmount(oldLine.getDiscountAmount());
         newLine.setLineTotal(oldLine.getLineTotal());
+        newLine.setGrossLineAmount(oldLine.getGrossLineAmount());
+        newLine.setUnitPriceExTax(oldLine.getUnitPriceExTax());
+        newLine.setTaxableAmount(oldLine.getTaxableAmount());
+        newLine.setTaxSnapshotRate(oldLine.getTaxSnapshotRate());
         return newLine;
     }
 

@@ -68,6 +68,8 @@ public class PurchaseOrderDtoMapper {
             order.setTotalTaxAmount(command.getTotalTaxAmount());
         if (command.getTotalDiscountAmount() != null)
             order.setTotalDiscountAmount(command.getTotalDiscountAmount());
+        if (command.getBillRoundOff() != null)
+            order.setBillRoundOff(command.getBillRoundOff());
         if (command.getGrandTotal() != null)
             order.setGrandTotal(command.getGrandTotal());
 
@@ -126,6 +128,8 @@ public class PurchaseOrderDtoMapper {
             order.setTotalTaxAmount(command.getTotalTaxAmount());
         if (command.getTotalDiscountAmount() != null)
             order.setTotalDiscountAmount(command.getTotalDiscountAmount());
+        if (command.getBillRoundOff() != null)
+            order.setBillRoundOff(command.getBillRoundOff());
         if (command.getGrandTotal() != null)
             order.setGrandTotal(command.getGrandTotal());
 
@@ -184,7 +188,8 @@ public class PurchaseOrderDtoMapper {
                 .totalAmount(order.getTotalAmount())
                 .totalTaxAmount(order.getTotalTaxAmount())
                 .totalDiscountAmount(order.getTotalDiscountAmount())
-                .roundOffAmount(order.getRoundOffAmount())
+                .roundOffAmount(order.getBillRoundOff() != null && order.getBillRoundOff().signum() != 0 ? order.getBillRoundOff() : order.getRoundOffAmount())
+                .billRoundOff(order.getBillRoundOff() != null ? order.getBillRoundOff() : BigDecimal.ZERO)
                 .grandTotal(order.getGrandTotal())
                 .paymentMethod(order.getPaymentMethod())
                 .reference(order.getReference())
@@ -304,6 +309,7 @@ public class PurchaseOrderDtoMapper {
                 .orgId(order.getOrgId())
                 .orderDate(order.getOrderDate())
                 .grandTotal(order.getGrandTotal())
+                .billRoundOff(order.getBillRoundOff() != null ? order.getBillRoundOff() : BigDecimal.ZERO)
                 .totalTaxAmount(order.getTotalTaxAmount())
                 .totalDiscountAmount(order.getTotalDiscountAmount())
                 .totalAmount(order.getTotalAmount())
