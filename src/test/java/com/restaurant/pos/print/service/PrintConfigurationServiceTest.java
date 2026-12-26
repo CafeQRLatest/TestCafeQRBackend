@@ -209,6 +209,108 @@ class PrintConfigurationServiceTest {
                 .hasMessageContaining("Local printing remains active");
     }
 
+    @Test
+    void acceptsValidAndroidUsbUsbSerialAndPhase4Profiles() {
+        PrintConfigurationRepository repository = mock(PrintConfigurationRepository.class);
+        TerminalRepository terminalRepository = mock(TerminalRepository.class);
+        PrintConfigurationService service = new PrintConfigurationService(
+                repository, terminalRepository, new ObjectMapper());
+        TenantContext.setCurrentTenant(clientId);
+
+        PrintConfigurationRequest request = request(Map.of(
+                "profiles", java.util.List.of(
+                        Map.of(
+                                "id", "usb-1",
+                                "name", "Counter USB",
+                                "connectionType", "ANDROID_USB",
+                                "usbVendorId", 1208,
+                                "usbProductId", 514,
+                                "enabled", true,
+                                "documents", java.util.List.of("BILL")
+                        ),
+                        Map.of(
+                                "id", "serial-1",
+                                "name", "Kitchen Serial",
+                                "connectionType", "USB_SERIAL",
+                                "usbVendorId", 6790,
+                                "usbProductId", 29987,
+                                "enabled", true,
+                                "documents", java.util.List.of("KOT")
+                        ),
+                        Map.of(
+                                "id", "ble-1",
+                                "name", "Mobile BLE",
+                                "connectionType", "BLUETOOTH_BLE",
+                                "btAddress", "AA:BB:CC:DD:EE:FF",
+                                "enabled", true,
+                                "documents", java.util.List.of("BILL")
+                        ),
+                        Map.of(
+                                "id", "sunmi-1",
+                                "name", "Sunmi Internal",
+                                "connectionType", "SUNMI_INTERNAL",
+                                "enabled", true,
+                                "documents", java.util.List.of("BILL")
+                        ),
+                        Map.of(
+                                "id", "ipp-1",
+                                "name", "IPP Printer",
+                                "connectionType", "IPP",
+                                "host", "192.168.1.50",
+                                "enabled", true,
+                                "documents", java.util.List.of("INVOICE")
+                        )
+                ),
+                "routes", java.util.List.of(),
+                "defaults", Map.of()
+        ));
+
+        service.save(request);
+
+        verify(repository).save(org.mockito.ArgumentMatchers.argThat(entity ->
+                entity.getSettingsJson().contains("ANDROID_USB")
+                        && entity.getSettingsJson().contains("USB_SERIAL")
+                        && entity.getSettingsJson().contains("BLUETOOTH_BLE")
+                        && entity.getSettingsJson().contains("SUNMI_INTERNAL")
+                        && entity.getSettingsJson().contains("IPP")));
+    }
+
+    @Test
+    void rejectsAndroidUsbProfileMissingVendorOrProductId() {
+        PrintConfigurationService service = serviceWithTenant();
+        PrintConfigurationRequest request = request(Map.of(
+                "profiles", java.util.List.of(Map.of(
+                        "id", "usb-missing",
+                        "name", "Counter USB",
+                        "connectionType", "ANDROID_USB",
+                        "usbVendorId", 1208,
+                        "enabled", true
+                ))
+        ));
+
+        assertThatThrownBy(() -> service.save(request))
+                .isInstanceOf(BusinessException.class)
+                .hasMessage("Android USB printer profiles require USB vendor and product IDs");
+    }
+
+    @Test
+    void rejectsUsbSerialProfileMissingVendorOrProductId() {
+        PrintConfigurationService service = serviceWithTenant();
+        PrintConfigurationRequest request = request(Map.of(
+                "profiles", java.util.List.of(Map.of(
+                        "id", "serial-missing",
+                        "name", "Serial USB",
+                        "connectionType", "USB_SERIAL",
+                        "usbProductId", 29987,
+                        "enabled", true
+                ))
+        ));
+
+        assertThatThrownBy(() -> service.save(request))
+                .isInstanceOf(BusinessException.class)
+                .hasMessage("USB serial printer profiles require USB vendor and product IDs");
+    }
+
     private PrintConfigurationService serviceWithTenant() {
         TenantContext.setCurrentTenant(clientId);
         return new PrintConfigurationService(

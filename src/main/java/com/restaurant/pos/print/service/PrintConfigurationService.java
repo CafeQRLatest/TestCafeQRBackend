@@ -313,6 +313,16 @@ public class PrintConfigurationService {
                         && profile.path("comPort").asText("").isBlank()) {
                     throw new BusinessException("Bluetooth printer profiles require a COM port");
                 }
+                if ("ANDROID_USB".equals(connection)
+                        && (profile.path("usbVendorId").asInt(0) <= 0
+                        || profile.path("usbProductId").asInt(0) <= 0)) {
+                    throw new BusinessException("Android USB printer profiles require USB vendor and product IDs");
+                }
+                if ("USB_SERIAL".equals(connection)
+                        && (profile.path("usbVendorId").asInt(0) <= 0
+                        || profile.path("usbProductId").asInt(0) <= 0)) {
+                    throw new BusinessException("USB serial printer profiles require USB vendor and product IDs");
+                }
             }
         }
 
