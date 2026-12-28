@@ -66,6 +66,7 @@ public class ReportService {
     private final org.springframework.context.ApplicationEventPublisher eventPublisher;
     private final CurrencyScaleService currencyScale;
     private final OrderTableService orderTableService;
+    private final com.restaurant.pos.purchase.query.PurchaseOrderQueryService purchaseOrderQueryService;
 
 
     // ─── Sales Summary ──────────────────────────────────────────────────────
@@ -702,6 +703,10 @@ public class ReportService {
         BigDecimal totalExpenses = cogs.add(operatingExpenses);
         BigDecimal netProfit = netSales.subtract(totalExpenses);
 
+        // Memo line only: purchases bought in the range. Not in totalExpenses/netProfit,
+        // because bought stock is an asset until sold (it reaches profit through COGS).
+        BigDecimal purchasesTotal = purchaseOrderQueryService.getConfirmedPurchasesTotal(from, to, resolvedOrgId);
+
         // Payment breakdown collected
         BigDecimal paymentCollected = getPaymentBreakdown(orders).stream()
                 .map(PaymentBreakdownDto::getTotalAmount)
@@ -737,6 +742,7 @@ public class ReportService {
                 .totalTax(outputTax)
                 .inputTax(BigDecimal.ZERO)
                 .cogsPurchases(cogs)
+                .purchasesTotal(purchasesTotal)
                 .operatingExpenses(operatingExpenses)
                 .totalExpenses(totalExpenses)
                 .netProfit(netProfit)

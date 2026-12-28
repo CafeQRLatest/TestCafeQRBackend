@@ -69,9 +69,9 @@ public class ConfigurationDto {
     @Builder.Default
     private String defaultBillingUiMode = "board";
     @Builder.Default
-    private String salesVersion = "v1";
+    private String salesVersion = "v2";
     @Builder.Default
-    private boolean posV2Enabled = false;
+    private boolean posV2Enabled = true;
     @Builder.Default
     private String nonStockSalesPolicy = "NONE";
     @Builder.Default

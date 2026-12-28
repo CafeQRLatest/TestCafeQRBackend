@@ -218,6 +218,7 @@ public class OrderStatsRollupService {
     private static final String RECOMPUTE_SQL =
             "WITH f AS MATERIALIZED ( " +
             "  SELECT o.id, o.terminal_id, COALESCE(o.total_amount, 0) AS amt, " +
+            "  COALESCE(o.grand_total, 0) AS gt, COALESCE(o.is_credit, false) AS is_credit, " +
             OrderOverviewService.STATUS_GROUP + " AS sg, " +
             OrderOverviewService.FULFILLMENT_GROUP + " AS ff, " +
             "  ((o.order_date AT TIME ZONE 'UTC') AT TIME ZONE :tz) AS lt " +
@@ -226,26 +227,7 @@ public class OrderStatsRollupService {
             "  AND " + OrderOverviewService.ACTIVE_FILTER +
             "  AND o.order_date >= :s AND o.order_date < :e " +
             "), a AS MATERIALIZED (SELECT * FROM f WHERE sg <> 'CANCELLED') " +
-            ", lp AS ( " +
-            "  SELECT DISTINCT ON (p.order_id) p.order_id, p.id, p.payment_method " +
-            "  FROM payments p JOIN a ON a.id = p.order_id ORDER BY p.order_id, p.created_at DESC " +
-            "), pay AS ( " +
-            "  SELECT a.id, a.terminal_id, a.amt, lp.id AS pid, " +
-            "         UPPER(COALESCE(NULLIF(TRIM(lp.payment_method), ''), 'UNPAID')) AS pm " +
-            "  FROM a LEFT JOIN lp ON lp.order_id = a.id " +
-            "), mix AS ( " +
-            "  SELECT pay.id, pay.terminal_id, MAX(pay.amt) AS amt, COUNT(s.id) AS n, " +
-            "    COALESCE(SUM(CASE WHEN UPPER(s.payment_method) = 'CASH' THEN s.amount END), 0) AS cash, " +
-            "    COALESCE(SUM(CASE WHEN UPPER(s.payment_method) <> 'CASH' THEN s.amount END), 0) AS online " +
-            "  FROM pay LEFT JOIN payment_splits s ON s.payment_id = pay.pid " +
-            "  WHERE pay.pm = 'MIXED' GROUP BY pay.id, pay.terminal_id " +
-            "), pay_rows AS ( " +
-            "  SELECT terminal_id, pm AS method, amt AS total FROM pay WHERE pm <> 'MIXED' " +
-            "  UNION ALL SELECT terminal_id, 'CASH', cash FROM mix WHERE n > 0 AND cash > 0 " +
-            "  UNION ALL SELECT terminal_id, 'ONLINE', online FROM mix WHERE n > 0 AND online > 0 " +
-            "  UNION ALL SELECT terminal_id, 'CASH', ROUND(amt / 2, :dp) FROM mix WHERE n = 0 " +
-            "  UNION ALL SELECT terminal_id, 'ONLINE', amt - ROUND(amt / 2, :dp) FROM mix WHERE n = 0 " +
-            ") " +
+            OrderOverviewService.paymentRowsCte(true) +
             "INSERT INTO order_stats_daily (client_id, org_id, stat_date, terminal_id, kind, k, cnt, total, qty, prec) " +
             "SELECT :c, :o, :d, x.terminal_id, x.kind, x.k, x.cnt, x.total, x.qty, x.prec FROM ( " +
             "  SELECT terminal_id, CAST('KPI' AS varchar) AS kind, CAST(NULL AS text) AS k, COUNT(*) AS cnt, " +
@@ -256,7 +238,7 @@ public class OrderStatsRollupService {
             "  UNION ALL SELECT terminal_id, 'HOUR', CAST(CAST(EXTRACT(HOUR FROM lt) AS integer) AS text), COUNT(*), SUM(amt), NULL, NULL " +
             "    FROM a GROUP BY 1, 3 " +
             "  UNION ALL SELECT terminal_id, 'FULFILLMENT', ff, COUNT(*), SUM(amt), NULL, NULL FROM a GROUP BY terminal_id, ff " +
-            "  UNION ALL SELECT terminal_id, 'PAYMENT', method, COUNT(*), SUM(total), NULL, NULL FROM pay_rows GROUP BY terminal_id, method " +
+            "  UNION ALL SELECT terminal_id, 'PAYMENT', method, COUNT(*), SUM(total), NULL, NULL FROM pay_rows WHERE total > 0 GROUP BY terminal_id, method " +
             "  UNION ALL SELECT a.terminal_id, 'ITEM', COALESCE(NULLIF(TRIM(ol.product_name), ''), 'Unknown Item'), COUNT(*), " +
             "    COALESCE(SUM(ol.line_total), 0), COALESCE(SUM(ol.quantity), 0), MAX(COALESCE(ol.uom_precision, 0)) " +
             "    FROM order_lines ol JOIN a ON a.id = ol.order_id WHERE ol.isactive = 'Y' GROUP BY 1, 3 " +

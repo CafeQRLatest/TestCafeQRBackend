@@ -110,11 +110,11 @@ public class SystemConfiguration {
 
     @Column(name = "sales_version", length = 20)
     @Builder.Default
-    private String salesVersion = "v1";
+    private String salesVersion = "v2";
 
     @Column(name = "pos_v2_enabled")
     @Builder.Default
-    private boolean posV2Enabled = false;
+    private boolean posV2Enabled = true;
 
     @Column(name = "non_stock_sales_policy", length = 20)
     @Builder.Default

@@ -67,6 +67,38 @@ public class OrderOverviewService {
             "AND COALESCE(UPPER(o.order_status), '') NOT IN ('VOID', 'VOIDED', 'MERGED') " +
             "AND o.order_no NOT LIKE '%\\_VOID\\_%' ESCAPE '\\' ";
 
+    /**
+     * Payment-method breakdown, same rules as the Payment Breakdown report (ReportService#getPaymentBreakdown):
+     * COMPLETED orders only; every active (not inactive / voided) payment counts, using the amount actually
+     * paid; split lines are used when present, MIXED without splits is halved CASH / ONLINE; completed orders
+     * with no active payment fall back to CREDIT (credit sale) or UNASSIGNED at the grand total.
+     * Needs CTE {@code a} with id, sg, is_credit, gt (and terminal_id when withTerminal) and parameter :dp.
+     * Defines CTEs {@code ap} and {@code pay_rows}(method, total [, terminal_id]); the caller must
+     * read pay_rows with {@code WHERE total > 0}.
+     */
+    static String paymentRowsCte(boolean withTerminal) {
+        String t = withTerminal ? "terminal_id, " : "";
+        String at = withTerminal ? "a.terminal_id, " : "";
+        String noSplit = "NOT EXISTS (SELECT 1 FROM payment_splits s0 WHERE s0.payment_id = ap.id) ";
+        return ", ap AS ( " +
+               "  SELECT p.id, p.order_id, " + at +
+               "         UPPER(COALESCE(NULLIF(TRIM(p.payment_method), ''), 'UNASSIGNED')) AS pm, " +
+               "         COALESCE(p.amount_paid, 0) AS amt " +
+               "  FROM payments p JOIN a ON a.id = p.order_id " +
+               "  WHERE a.sg = 'COMPLETED' AND UPPER(COALESCE(p.isactive, 'Y')) <> 'N' " +
+               "    AND UPPER(COALESCE(p.doc_status, '')) NOT IN ('VOID', 'VOIDED') " +
+               "), pay_rows AS ( " +
+               "  SELECT " + at + "UPPER(COALESCE(NULLIF(TRIM(s.payment_method), ''), 'UNASSIGNED')) AS method, " +
+               "         COALESCE(s.amount, 0) AS total " +
+               "  FROM ap JOIN payment_splits s ON s.payment_id = ap.id " +
+               "  UNION ALL SELECT " + t + "pm, amt FROM ap WHERE pm <> 'MIXED' AND " + noSplit +
+               "  UNION ALL SELECT " + t + "'CASH', ROUND(amt / 2, :dp) FROM ap WHERE pm = 'MIXED' AND " + noSplit +
+               "  UNION ALL SELECT " + t + "'ONLINE', amt - ROUND(amt / 2, :dp) FROM ap WHERE pm = 'MIXED' AND " + noSplit +
+               "  UNION ALL SELECT " + at + "CASE WHEN a.is_credit THEN 'CREDIT' ELSE 'UNASSIGNED' END, a.gt " +
+               "  FROM a WHERE a.sg = 'COMPLETED' AND NOT EXISTS (SELECT 1 FROM ap WHERE ap.order_id = a.id) " +
+               ") ";
+    }
+
     private static final String UUID_RE =
             "'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'";
 
@@ -185,7 +217,8 @@ public class OrderOverviewService {
 
         StringBuilder sql = new StringBuilder();
         sql.append("WITH f AS MATERIALIZED ( ")
-           .append("  SELECT o.id, COALESCE(o.total_amount, 0) AS amt, ")
+           .append("  SELECT o.id, COALESCE(o.total_amount, 0) AS amt, COALESCE(o.grand_total, 0) AS gt, ")
+           .append("  COALESCE(o.is_credit, false) AS is_credit, ")
            .append(STATUS_GROUP).append(" AS sg, ")
            .append(FULFILLMENT_GROUP).append(" AS ff, ")
            .append("  o.warehouse_id, o.vendor_id, ")
@@ -194,31 +227,7 @@ public class OrderOverviewService {
            .append("), a AS MATERIALIZED (SELECT * FROM f WHERE sg <> 'CANCELLED') ");
 
         if (isSale) {
-            // Latest payment per order decides the method (mirrors Order#paymentMethod @Formula),
-            // as a set-based DISTINCT ON join so large ranges can hash-join.
-            // MIXED payments are split into CASH / ONLINE using payment_splits; without splits
-            // the amount is halved, matching OrderDtoMapper's fallback.
-            sql.append(", lp AS ( ")
-               .append("  SELECT DISTINCT ON (p.order_id) p.order_id, p.id, p.payment_method ")
-               .append("  FROM payments p JOIN a ON a.id = p.order_id ")
-               .append("  ORDER BY p.order_id, p.created_at DESC ")
-               .append("), pay AS ( ")
-               .append("  SELECT a.id, a.amt, lp.id AS pid, ")
-               .append("         UPPER(COALESCE(NULLIF(TRIM(lp.payment_method), ''), 'UNPAID')) AS pm ")
-               .append("  FROM a LEFT JOIN lp ON lp.order_id = a.id ")
-               .append("), mix AS ( ")
-               .append("  SELECT pay.id, MAX(pay.amt) AS amt, COUNT(s.id) AS n, ")
-               .append("    COALESCE(SUM(CASE WHEN UPPER(s.payment_method) = 'CASH' THEN s.amount END), 0) AS cash, ")
-               .append("    COALESCE(SUM(CASE WHEN UPPER(s.payment_method) <> 'CASH' THEN s.amount END), 0) AS online ")
-               .append("  FROM pay LEFT JOIN payment_splits s ON s.payment_id = pay.pid ")
-               .append("  WHERE pay.pm = 'MIXED' GROUP BY pay.id ")
-               .append("), pay_rows AS ( ")
-               .append("  SELECT pm AS method, amt AS total FROM pay WHERE pm <> 'MIXED' ")
-               .append("  UNION ALL SELECT 'CASH', cash FROM mix WHERE n > 0 AND cash > 0 ")
-               .append("  UNION ALL SELECT 'ONLINE', online FROM mix WHERE n > 0 AND online > 0 ")
-               .append("  UNION ALL SELECT 'CASH', ROUND(amt / 2, :dp) FROM mix WHERE n = 0 ")
-               .append("  UNION ALL SELECT 'ONLINE', amt - ROUND(amt / 2, :dp) FROM mix WHERE n = 0 ")
-               .append(") ");
+            sql.append(paymentRowsCte(false));
         }
 
         sql.append("SELECT CAST('KPI' AS text) AS kind, CAST(NULL AS text) AS k, COUNT(*) AS cnt, ")
@@ -230,7 +239,7 @@ public class OrderOverviewService {
 
         if (isSale) {
             sql.append("UNION ALL SELECT 'FULFILLMENT', ff, COUNT(*), SUM(amt), NULL, NULL FROM a GROUP BY ff ")
-               .append("UNION ALL SELECT 'PAYMENT', method, COUNT(*), SUM(total), NULL, NULL FROM pay_rows GROUP BY method ");
+               .append("UNION ALL SELECT 'PAYMENT', method, COUNT(*), SUM(total), NULL, NULL FROM pay_rows WHERE total > 0 GROUP BY method ");
         } else {
             sql.append("UNION ALL (SELECT 'WAREHOUSE', CAST(warehouse_id AS text), COUNT(*), SUM(amt), NULL, NULL FROM a ")
                .append("  WHERE warehouse_id IS NOT NULL GROUP BY warehouse_id ORDER BY 4 DESC LIMIT 10) ")

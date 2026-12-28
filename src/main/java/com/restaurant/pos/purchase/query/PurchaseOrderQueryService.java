@@ -229,6 +229,21 @@ public class PurchaseOrderQueryService {
         return val != null ? val : java.math.BigDecimal.ZERO;
     }
 
+    /**
+     * Total value of confirmed/completed purchase orders in the range, for the Profit &amp; Loss
+     * "Purchases" memo line. Drafts, void and cancelled orders are not counted.
+     */
+    @Transactional(readOnly = true)
+    public java.math.BigDecimal getConfirmedPurchasesTotal(java.time.Instant from, java.time.Instant to, UUID orgId) {
+        return fetchFilteredPurchaseOrders(from, to, orgId, null, null, false).stream()
+                .filter(o -> {
+                    String status = o.getOrderStatus() != null ? o.getOrderStatus().toUpperCase() : "";
+                    return !"DRAFT".equals(status) && !"VOID".equals(status) && !"CANCELLED".equals(status);
+                })
+                .map(o -> safe(o.getGrandTotal()))
+                .reduce(java.math.BigDecimal.ZERO, java.math.BigDecimal::add);
+    }
+
     @Transactional(readOnly = true)
     public com.restaurant.pos.purchase.dto.PurchaseReportSummaryDto getPurchaseSummary(
             java.time.Instant from, java.time.Instant to, UUID orgId, UUID vendorId, UUID warehouseId) {

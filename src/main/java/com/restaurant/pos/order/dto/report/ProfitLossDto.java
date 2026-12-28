@@ -18,6 +18,8 @@ public class ProfitLossDto {
     private BigDecimal totalTax;
     private BigDecimal inputTax;
     private BigDecimal cogsPurchases;
+    /** Memo only: value of purchase orders in the range. Not part of net profit (stock is an asset until sold). */
+    private BigDecimal purchasesTotal;
     private BigDecimal operatingExpenses;
     private BigDecimal totalExpenses;
     private BigDecimal netProfit;
