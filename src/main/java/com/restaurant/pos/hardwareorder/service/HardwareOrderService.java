@@ -22,19 +22,28 @@ import com.restaurant.pos.payment.service.MetaCapiService;
 import com.restaurant.pos.payment.service.RazorpayService;
 import com.restaurant.pos.product.service.DefaultUomService;
 import com.restaurant.pos.purchasing.service.DefaultCurrencyService;
+import com.restaurant.pos.subscription.domain.ClientSubscriptionModule;
+import com.restaurant.pos.subscription.domain.ModuleName;
+import com.restaurant.pos.subscription.repository.ClientSubscriptionModuleRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.security.SecureRandom;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 @Slf4j
 @Service
@@ -42,6 +51,17 @@ import java.util.UUID;
 public class HardwareOrderService {
 
     private static final Set<String> SUPPORTED_CHECKOUT_CURRENCIES = Set.of("INR", "USD");
+    private static final long BASE_RENEWAL_INR_PAISE = 99900L;
+    private static final long BASE_RENEWAL_USD_CENTS = 3200L;
+    private static final Set<ModuleName> FREE_BASE_MODULES = Set.of(
+            ModuleName.TABLE_QR, ModuleName.MENU_IMAGES, ModuleName.ONLINE_DELIVERY
+    );
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final String PW_UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+    private static final String PW_LOWER = "abcdefghjkmnpqrstuvwxyz";
+    private static final String PW_DIGITS = "23456789";
+    private static final String PW_SYMBOLS = "@#$%";
+    private static final String PW_ALL = PW_UPPER + PW_LOWER + PW_DIGITS + PW_SYMBOLS;
 
     private final HardwareOrderRepository hardwareOrderRepository;
     private final RazorpayService razorpayService;
@@ -55,12 +75,30 @@ public class HardwareOrderService {
     private final DefaultCurrencyService defaultCurrencyService;
     private final PasswordEncoder passwordEncoder;
     private final MetaCapiService metaCapiService;
+    private final ClientSubscriptionModuleRepository clientSubscriptionModuleRepository;
+
+    @Value("${integrations.admin-order-emails:pnriyas50@gmail.com,cafeqrllp@gmail.com}")
+    private String adminOrderEmails = "pnriyas50@gmail.com,cafeqrllp@gmail.com";
 
     private record PlanSpec(String planName, long inrPaise, long usdCents) {
         long amountFor(String currency) {
             return "USD".equals(currency) ? usdCents : inrPaise;
         }
     }
+
+    private record AddonSpec(long inrPaise, long usdCents, boolean branchScoped) {
+        long amountFor(String currency) {
+            return "USD".equals(currency) ? usdCents : inrPaise;
+        }
+    }
+
+    private static final Map<ModuleName, AddonSpec> PAID_ADDONS = Map.of(
+            ModuleName.KOT, new AddonSpec(49900L, 600L, true),
+            ModuleName.CREDIT_LEDGER, new AddonSpec(49900L, 600L, false),
+            ModuleName.CRM, new AddonSpec(99900L, 1200L, false),
+            ModuleName.BARCODE_SCANNER, new AddonSpec(99900L, 1200L, false),
+            ModuleName.INVENTORY, new AddonSpec(199900L, 2400L, true)
+    );
 
     public Map<String, Object> createPayment(CreateHardwareOrderRequest request) {
         if (request == null || isBlank(request.getPlanId())) {
@@ -78,7 +116,17 @@ public class HardwareOrderService {
 
         String planId = request.getPlanId().trim().toUpperCase(Locale.ROOT);
         PlanSpec planSpec = resolvePlanSpec(planId);
-        long amountMinorUnits = planSpec.amountFor(checkoutCurrency);
+        List<ModuleName> selectedAddons = resolveAddonModules(request.getSelectedModules());
+        long addonAmountMinorUnits = selectedAddons.stream()
+                .mapToLong(m -> PAID_ADDONS.get(m).amountFor(checkoutCurrency))
+                .sum();
+        long amountMinorUnits = planSpec.amountFor(checkoutCurrency) + addonAmountMinorUnits;
+        long renewalBase = "USD".equals(checkoutCurrency) ? BASE_RENEWAL_USD_CENTS : BASE_RENEWAL_INR_PAISE;
+        long recurringAmountMinorUnits = renewalBase + addonAmountMinorUnits;
+        long oneTimeAmountMinorUnits = Math.max(0L, amountMinorUnits - recurringAmountMinorUnits);
+        String selectedModulesCsv = selectedAddons.isEmpty()
+                ? null
+                : selectedAddons.stream().map(Enum::name).collect(Collectors.joining(","));
         String planName = planSpec.planName();
 
         String normalizedDialCode = resolveDialCode(customer.getDialCode(), countryDefaults);
@@ -96,6 +144,9 @@ public class HardwareOrderService {
         Map<String, Object> notes = new LinkedHashMap<>();
         notes.put("type", "hardware_bundle_order");
         notes.put("plan_id", planId);
+        if (selectedModulesCsv != null) {
+            notes.put("selected_modules", selectedModulesCsv);
+        }
         notes.put("country", resolvedCountry);
         notes.put("timezone", resolvedTimezone);
         notes.put("checkout_currency", checkoutCurrency);
@@ -114,6 +165,7 @@ public class HardwareOrderService {
         HardwareOrder hwOrder = HardwareOrder.builder()
                 .planId(planId)
                 .planName(planName)
+                .selectedModules(selectedModulesCsv)
                 .customerName(customer.getName().trim())
                 .customerPhone(normalizedPhone)
                 .customerEmail(normalizedEmail)
@@ -130,6 +182,8 @@ public class HardwareOrderService {
                 .pincode(trimOrNull(customer.getPincode()))
                 .razorpayOrderId(order.getOrderId())
                 .amountPaise(amountMinorUnits)
+                .recurringAmountPaise(recurringAmountMinorUnits)
+                .oneTimeAmountPaise(oneTimeAmountMinorUnits)
                 .currency(order.getCurrency())
                 .status("PENDING")
                 .build();
@@ -145,6 +199,7 @@ public class HardwareOrderService {
         response.put("currency", order.getCurrency());
         response.put("planName", planName);
         response.put("country", resolvedCountry);
+        response.put("selectedModules", selectedAddons.stream().map(Enum::name).toList());
         return response;
     }
 
@@ -201,6 +256,7 @@ public class HardwareOrderService {
         result.put("planId", order.getPlanId());
         result.put("planName", order.getPlanName());
         result.put("currency", order.getCurrency());
+        result.put("selectedModules", parseSelectedModulesCsv(order.getSelectedModules()));
         if ("PAID".equalsIgnoreCase(order.getStatus())) {
             result.put("paymentId", order.getRazorpayPaymentId());
         }
@@ -305,25 +361,33 @@ public class HardwareOrderService {
             log.info("Existing user found for email {}. Extending active subscription by 1 year.", email);
 
             if (user.getClientId() != null) {
-                clientRepository.findById(user.getClientId()).ifPresent(client -> {
-                    LocalDateTime base = client.getSubscriptionExpiryDate() != null && client.getSubscriptionExpiryDate().isAfter(LocalDateTime.now())
+                LocalDateTime targetExpiry = oneYearLater;
+                Optional<Client> existingClientOpt = clientRepository.findById(user.getClientId());
+                if (existingClientOpt.isPresent()) {
+                    Client client = existingClientOpt.get();
+                    targetExpiry = client.getSubscriptionExpiryDate() != null && client.getSubscriptionExpiryDate().isAfter(LocalDateTime.now())
                             ? client.getSubscriptionExpiryDate().plusYears(1)
                             : oneYearLater;
                     client.setSubscriptionStatus("ACTIVE");
-                    client.setSubscriptionExpiryDate(base);
+                    client.setSubscriptionExpiryDate(targetExpiry);
                     clientRepository.save(client);
-                });
+                }
 
                 if (user.getOrgId() != null) {
-                    organizationRepository.findById(user.getOrgId()).ifPresent(org -> {
+                    Optional<Organization> existingOrgOpt = organizationRepository.findById(user.getOrgId());
+                    if (existingOrgOpt.isPresent()) {
+                        Organization org = existingOrgOpt.get();
                         LocalDateTime base = org.getSubscriptionExpiryDate() != null && org.getSubscriptionExpiryDate().isAfter(LocalDateTime.now())
                                 ? org.getSubscriptionExpiryDate().plusYears(1)
                                 : oneYearLater;
                         org.setSubscriptionStatus("ACTIVE");
                         org.setSubscriptionExpiryDate(base);
                         organizationRepository.save(org);
-                    });
+                        targetExpiry = base;
+                    }
                 }
+
+                activateSelectedModules(user.getClientId(), user.getOrgId(), order.getSelectedModules(), targetExpiry, order.getCurrency());
             }
 
             user.setTermsAcceptedVersion("v1.0");
@@ -381,6 +445,7 @@ public class HardwareOrderService {
             defaultOrg = organizationRepository.save(defaultOrg);
 
             defaultCurrencyService.ensureDefaultCurrency(clientId, defaultOrg.getId(), resolvedCountry);
+            activateSelectedModules(clientId, defaultOrg.getId(), order.getSelectedModules(), oneYearLater, order.getCurrency());
 
             // 3. Seed Tenant Roles
             authService.seedTenantRoles(clientId, "ONLINE_CHECKOUT");
@@ -390,9 +455,7 @@ public class HardwareOrderService {
                     .orElseGet(() -> roleRepository.findByName("SUPER_ADMIN")
                             .orElse(null));
 
-            String rawPassword = "CafeQR@" + (order.getCustomerPhone() != null && order.getCustomerPhone().length() >= 4
-                    ? order.getCustomerPhone().substring(order.getCustomerPhone().length() - 4)
-                    : "2026");
+            String rawPassword = generateSecurePassword();
 
             User newUser = User.builder()
                     .firstName(order.getCustomerName() != null ? order.getCustomerName() : "Partner")
@@ -419,60 +482,155 @@ public class HardwareOrderService {
     }
 
     private void notifyAdminOfNewOrder(HardwareOrder order) {
-        try {
-            String adminEmail = "pnriyas50@gmail.com";
-            String formattedAmount = formatOrderAmount(order.getAmountPaise(), order.getCurrency());
-            String subject = "🎉 New CafeQR Order: " + order.getPlanName() + " - " + order.getCustomerName();
-            String body = String.format("""
-                    NEW HARDWARE & SOFTWARE ORDER RECEIVED!
-                    ---------------------------------------
-                    Plan: %s
-                    Amount: %s
-                    Payment ID: %s
-                    Order ID: %s
-                    Country / Timezone / Local Currency: %s / %s / %s
+        String formattedAmount = formatOrderAmount(order.getAmountPaise(), order.getCurrency());
+        String modulesLabel = isBlank(order.getSelectedModules()) ? "None (Base Only)" : order.getSelectedModules();
+        String subject = "🎉 New CafeQR Order: " + order.getPlanName() + " - " + order.getCustomerName();
+        String body = String.format("""
+                NEW HARDWARE & SOFTWARE ORDER RECEIVED!
+                ---------------------------------------
+                Plan: %s
+                Add-On Modules: %s
+                Amount: %s
+                Payment ID: %s
+                Order ID: %s
+                Country / Timezone / Local Currency: %s / %s / %s
 
-                    CUSTOMER DETAILS:
-                    Name: %s
-                    Business: %s (%s)
-                    Phone: %s
-                    Email: %s
+                CUSTOMER DETAILS:
+                Name: %s
+                Business: %s (%s)
+                Phone: %s
+                Email: %s
 
-                    SHIPPING ADDRESS:
-                    %s
-                    %s
-                    %s, %s - %s (%s)
+                SHIPPING ADDRESS:
+                %s
+                %s
+                %s, %s - %s (%s)
 
-                    Date: %s
-                    ---------------------------------------
-                    Please prepare any hardware shipment and reach out to the customer if needed.
-                    """,
-                    order.getPlanName(),
-                    formattedAmount,
-                    safe(order.getRazorpayPaymentId()),
-                    order.getRazorpayOrderId(),
-                    safe(order.getCountry()),
-                    safe(order.getTimezone()),
-                    safe(order.getLocalCurrencyCode()),
-                    safe(order.getCustomerName()),
-                    !isBlank(order.getBusinessName()) ? order.getBusinessName() : "N/A",
-                    safe(order.getPosType()),
-                    safe(order.getCustomerPhone()),
-                    safe(order.getCustomerEmail()),
-                    safe(order.getAddressLine1()),
-                    safe(order.getArea()),
-                    safe(order.getCity()),
-                    safe(order.getState()),
-                    safe(order.getPincode()),
-                    safe(order.getCountry()),
-                    order.getCreatedAt() != null ? order.getCreatedAt().toString() : "Now"
-            );
+                Date: %s
+                ---------------------------------------
+                Please prepare any hardware shipment and reach out to the customer if needed.
+                """,
+                order.getPlanName(),
+                modulesLabel,
+                formattedAmount,
+                safe(order.getRazorpayPaymentId()),
+                order.getRazorpayOrderId(),
+                safe(order.getCountry()),
+                safe(order.getTimezone()),
+                safe(order.getLocalCurrencyCode()),
+                safe(order.getCustomerName()),
+                !isBlank(order.getBusinessName()) ? order.getBusinessName() : "N/A",
+                safe(order.getPosType()),
+                safe(order.getCustomerPhone()),
+                safe(order.getCustomerEmail()),
+                safe(order.getAddressLine1()),
+                safe(order.getArea()),
+                safe(order.getCity()),
+                safe(order.getState()),
+                safe(order.getPincode()),
+                safe(order.getCountry()),
+                order.getCreatedAt() != null ? order.getCreatedAt().toString() : "Now"
+        );
 
-            log.info("Order Notification Email for {}:\n{}", adminEmail, body);
-            emailService.sendAdminOrderNotification(adminEmail, subject, body);
-        } catch (Exception e) {
-            log.warn("Could not dispatch admin order notification email: {}", e.getMessage());
+        String recipientsRaw = !isBlank(adminOrderEmails) ? adminOrderEmails : "pnriyas50@gmail.com,cafeqrllp@gmail.com";
+        for (String rawEmail : recipientsRaw.split(",")) {
+            String recipient = rawEmail.trim();
+            if (recipient.isEmpty()) continue;
+            try {
+                log.info("Order Notification Email queued for {}", recipient);
+                emailService.sendAdminOrderNotification(recipient, subject, body);
+            } catch (Exception e) {
+                log.warn("Could not dispatch admin order notification email to {}: {}", recipient, e.getMessage());
+            }
         }
+    }
+
+    private List<ModuleName> resolveAddonModules(List<String> rawModules) {
+        if (rawModules == null || rawModules.isEmpty()) {
+            return List.of();
+        }
+        Set<ModuleName> resolved = new LinkedHashSet<>();
+        for (String raw : rawModules) {
+            if (isBlank(raw)) continue;
+            ModuleName mod;
+            try {
+                mod = ModuleName.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException ex) {
+                throw new BusinessException("Invalid add-on module: " + raw);
+            }
+            if (FREE_BASE_MODULES.contains(mod)) {
+                continue;
+            }
+            if (!PAID_ADDONS.containsKey(mod)) {
+                throw new BusinessException("Unsupported add-on module: " + mod.name());
+            }
+            resolved.add(mod);
+        }
+        return new ArrayList<>(resolved);
+    }
+
+    private List<String> parseSelectedModulesCsv(String csv) {
+        if (isBlank(csv)) return List.of();
+        List<String> out = new ArrayList<>();
+        for (String part : csv.split(",")) {
+            String t = part.trim().toUpperCase(Locale.ROOT);
+            if (!t.isEmpty()) out.add(t);
+        }
+        return out;
+    }
+
+    private void activateSelectedModules(UUID clientId, UUID orgId, String selectedModulesCsv, LocalDateTime expiry, String currency) {
+        List<String> names = parseSelectedModulesCsv(selectedModulesCsv);
+        if (clientId == null || names.isEmpty()) {
+            return;
+        }
+        String effectiveCurrency = !isBlank(currency) ? currency.trim().toUpperCase(Locale.ROOT) : "INR";
+        for (String name : names) {
+            ModuleName mod;
+            try {
+                mod = ModuleName.valueOf(name);
+            } catch (IllegalArgumentException ex) {
+                log.warn("Skipping unknown persisted module '{}' during order provisioning", name);
+                continue;
+            }
+            AddonSpec spec = PAID_ADDONS.get(mod);
+            if (spec == null) continue;
+
+            UUID moduleOrgId = spec.branchScoped() ? orgId : null;
+            Optional<ClientSubscriptionModule> existingOpt = moduleOrgId != null
+                    ? clientSubscriptionModuleRepository.findByClientIdAndOrgIdAndModuleName(clientId, moduleOrgId, mod)
+                    : clientSubscriptionModuleRepository.findByClientIdAndModuleName(clientId, mod)
+                            .filter(m -> m.getOrgId() == null);
+
+            ClientSubscriptionModule entity = existingOpt.orElseGet(() -> ClientSubscriptionModule.builder()
+                    .clientId(clientId)
+                    .orgId(moduleOrgId)
+                    .moduleName(mod)
+                    .build());
+            entity.setStatus("ACTIVE");
+            entity.setAutoRenew(true);
+            entity.setAnnualPricePaise(spec.amountFor(effectiveCurrency));
+            entity.setExpiryDate(expiry);
+            clientSubscriptionModuleRepository.save(entity);
+        }
+    }
+
+    static String generateSecurePassword() {
+        char[] chars = new char[12];
+        chars[0] = PW_UPPER.charAt(SECURE_RANDOM.nextInt(PW_UPPER.length()));
+        chars[1] = PW_LOWER.charAt(SECURE_RANDOM.nextInt(PW_LOWER.length()));
+        chars[2] = PW_DIGITS.charAt(SECURE_RANDOM.nextInt(PW_DIGITS.length()));
+        chars[3] = PW_SYMBOLS.charAt(SECURE_RANDOM.nextInt(PW_SYMBOLS.length()));
+        for (int i = 4; i < chars.length; i++) {
+            chars[i] = PW_ALL.charAt(SECURE_RANDOM.nextInt(PW_ALL.length()));
+        }
+        for (int i = chars.length - 1; i > 0; i--) {
+            int j = SECURE_RANDOM.nextInt(i + 1);
+            char tmp = chars[i];
+            chars[i] = chars[j];
+            chars[j] = tmp;
+        }
+        return new String(chars);
     }
 
     private PlanSpec resolvePlanSpec(String planId) {

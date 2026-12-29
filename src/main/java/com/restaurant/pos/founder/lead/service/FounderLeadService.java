@@ -570,6 +570,9 @@ public class FounderLeadService {
                     String effectiveCurrency = (req.getCurrency() != null && !req.getCurrency().isBlank())
                             ? req.getCurrency().trim().toUpperCase(Locale.ROOT)
                             : "INR";
+                    String leadNotes = lead != null ? lead.getNotes() : null;
+                    String fbp = extractAttrToken(leadNotes, "fbp");
+                    String fbc = extractAttrToken(leadNotes, "fbc");
                     metaCapiService.sendCrmPurchaseAsync(
                             invoiceNo,
                             req.getPaymentAmountPaise(),
@@ -578,8 +581,12 @@ public class FounderLeadService {
                             custEmail,
                             custPhone,
                             custCity,
-                            moduleSummary);
-                    paymentSummary += " · Meta CAPI queued";
+                            moduleSummary,
+                            fbp,
+                            fbc);
+                    paymentSummary += (fbp != null || fbc != null)
+                            ? " · Meta CAPI queued (with fbp/fbc)"
+                            : " · Meta CAPI queued";
                 }
             }
         }
@@ -721,5 +728,29 @@ public class FounderLeadService {
                 .matchedDaysLeft(daysLeft)
                 .matchedActiveModules(activeModules)
                 .build();
+    }
+
+    static String extractAttrToken(String notes, String key) {
+        if (notes == null || notes.isBlank() || key == null || key.isBlank()) {
+            return null;
+        }
+        String needle = key + "=";
+        int start = notes.indexOf(needle);
+        while (start >= 0) {
+            boolean boundaryOk = start == 0 || !Character.isLetterOrDigit(notes.charAt(start - 1));
+            if (boundaryOk) {
+                int valStart = start + needle.length();
+                int end = valStart;
+                while (end < notes.length()) {
+                    char ch = notes.charAt(end);
+                    if (ch == '|' || ch == ' ' || ch == '\n' || ch == '\r' || ch == ';') break;
+                    end++;
+                }
+                String value = notes.substring(valStart, end).trim();
+                return value.isEmpty() ? null : value;
+            }
+            start = notes.indexOf(needle, start + 1);
+        }
+        return null;
     }
 }

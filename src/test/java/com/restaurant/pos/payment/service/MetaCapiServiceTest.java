@@ -173,4 +173,32 @@ class MetaCapiServiceTest {
                 .containsEntry("order_id", "CQ-INV-00042");
         assertThat((BigDecimal) customData.get("value")).isEqualByComparingTo("3496.00");
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void buildCrmPurchasePayloadIncludesFbpFbcAndInrCountryHash() {
+        HttpClient client = mock(HttpClient.class);
+        MetaCapiService service = new MetaCapiService(new ObjectMapper(), client);
+        ReflectionTestUtils.setField(service, "accessToken", "test-token");
+
+        Map<String, Object> root = service.buildCrmPurchasePayload(
+                "CQ-INV-00099",
+                249900L,
+                "INR",
+                "Anand Nair",
+                "anand@example.com",
+                "9876543210",
+                "Thrissur",
+                "Base POS",
+                1734860000L,
+                "fb.1.1734860000.12345",
+                "fb.1.1734860000.AbCdEf");
+
+        Map<String, Object> event = ((List<Map<String, Object>>) root.get("data")).get(0);
+        Map<String, Object> userData = (Map<String, Object>) event.get("user_data");
+        assertThat(userData)
+                .containsEntry("fbp", "fb.1.1734860000.12345")
+                .containsEntry("fbc", "fb.1.1734860000.AbCdEf");
+        assertThat((List<String>) userData.get("country")).first().asString().hasSize(64);
+    }
 }

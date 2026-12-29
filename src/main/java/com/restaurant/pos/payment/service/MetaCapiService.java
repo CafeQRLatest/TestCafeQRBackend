@@ -88,7 +88,22 @@ public class MetaCapiService {
             String phone,
             String city,
             String contentName) {
-        sendCrmPurchase(eventId, amountPaise, currency, name, email, phone, city, contentName);
+        sendCrmPurchase(eventId, amountPaise, currency, name, email, phone, city, contentName, null, null);
+    }
+
+    @Async
+    public void sendCrmPurchaseAsync(
+            String eventId,
+            long amountPaise,
+            String currency,
+            String name,
+            String email,
+            String phone,
+            String city,
+            String contentName,
+            String fbp,
+            String fbc) {
+        sendCrmPurchase(eventId, amountPaise, currency, name, email, phone, city, contentName, fbp, fbc);
     }
 
     void sendPurchase(HardwareOrder order) {
@@ -113,7 +128,9 @@ public class MetaCapiService {
             String email,
             String phone,
             String city,
-            String contentName) {
+            String contentName,
+            String fbp,
+            String fbc) {
         if (amountPaise <= 0 || !enabled || isBlank(datasetId) || isBlank(accessToken)) {
             return;
         }
@@ -124,7 +141,7 @@ public class MetaCapiService {
         sendPayload(
                 eventId,
                 buildCrmPurchasePayload(
-                        eventId, amountPaise, currency, name, email, phone, city, contentName, Instant.now().getEpochSecond())
+                        eventId, amountPaise, currency, name, email, phone, city, contentName, Instant.now().getEpochSecond(), fbp, fbc)
         );
     }
 
@@ -223,6 +240,21 @@ public class MetaCapiService {
             String city,
             String contentName,
             long eventTimeEpochSeconds) {
+        return buildCrmPurchasePayload(eventId, amountPaise, currency, name, email, phone, city, contentName, eventTimeEpochSeconds, null, null);
+    }
+
+    Map<String, Object> buildCrmPurchasePayload(
+            String eventId,
+            long amountPaise,
+            String currency,
+            String name,
+            String email,
+            String phone,
+            String city,
+            String contentName,
+            long eventTimeEpochSeconds,
+            String fbp,
+            String fbc) {
         String effectiveCurrency = isBlank(currency) ? "INR" : currency.trim().toUpperCase(Locale.ROOT);
         Map<String, Object> userData = new LinkedHashMap<>();
         putHashed(userData, "em", normalizeText(email));
@@ -230,6 +262,15 @@ public class MetaCapiService {
         putHashed(userData, "fn", normalizeFirstName(name));
         putHashed(userData, "ln", normalizeLastName(name));
         putHashed(userData, "ct", normalizeText(city));
+        if ("INR".equals(effectiveCurrency)) {
+            putHashed(userData, "country", "in");
+        }
+        if (!isBlank(fbp)) {
+            userData.put("fbp", fbp.trim());
+        }
+        if (!isBlank(fbc)) {
+            userData.put("fbc", fbc.trim());
+        }
 
         Map<String, Object> customData = new LinkedHashMap<>();
         customData.put("event_source", "crm");

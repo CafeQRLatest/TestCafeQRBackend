@@ -26,6 +26,9 @@ public class HardwareOrder {
     @Column(name = "plan_name", nullable = false)
     private String planName;
 
+    @Column(name = "selected_modules")
+    private String selectedModules;
+
     @Column(name = "customer_name", nullable = false)
     private String customerName;
 

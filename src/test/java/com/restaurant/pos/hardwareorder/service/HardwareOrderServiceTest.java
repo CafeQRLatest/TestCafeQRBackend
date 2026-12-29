@@ -19,17 +19,23 @@ import com.restaurant.pos.payment.dto.RazorpayOrderResponse;
 import com.restaurant.pos.payment.service.MetaCapiService;
 import com.restaurant.pos.payment.service.RazorpayService;
 import com.restaurant.pos.product.service.DefaultUomService;
+import com.restaurant.pos.common.exception.BusinessException;
 import com.restaurant.pos.purchasing.service.DefaultCurrencyService;
+import com.restaurant.pos.subscription.domain.ClientSubscriptionModule;
+import com.restaurant.pos.subscription.domain.ModuleName;
+import com.restaurant.pos.subscription.repository.ClientSubscriptionModuleRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -47,6 +53,7 @@ class HardwareOrderServiceTest {
     private DefaultCurrencyService defaultCurrencyService;
     private PasswordEncoder passwordEncoder;
     private MetaCapiService metaCapiService;
+    private ClientSubscriptionModuleRepository clientSubscriptionModuleRepository;
     private HardwareOrderService service;
 
     @BeforeEach
@@ -63,9 +70,11 @@ class HardwareOrderServiceTest {
         defaultCurrencyService = mock(DefaultCurrencyService.class);
         passwordEncoder = mock(PasswordEncoder.class);
         metaCapiService = mock(MetaCapiService.class);
+        clientSubscriptionModuleRepository = mock(ClientSubscriptionModuleRepository.class);
 
         when(passwordEncoder.encode(anyString())).thenReturn("encoded-pw");
         when(hardwareOrderRepository.save(any(HardwareOrder.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(clientSubscriptionModuleRepository.save(any(ClientSubscriptionModule.class))).thenAnswer(inv -> inv.getArgument(0));
 
         service = new HardwareOrderService(
                 hardwareOrderRepository,
@@ -79,7 +88,8 @@ class HardwareOrderServiceTest {
                 defaultUomService,
                 defaultCurrencyService,
                 passwordEncoder,
-                metaCapiService
+                metaCapiService,
+                clientSubscriptionModuleRepository
         );
     }
 
@@ -214,8 +224,14 @@ class HardwareOrderServiceTest {
         verify(defaultUomService).ensureDefaultUom(clientId);
         verify(defaultCurrencyService).ensureDefaultCurrency(clientId, orgId, "MV");
         verify(authService).seedTenantRoles(clientId, "ONLINE_CHECKOUT");
-        verify(emailService).sendWelcomeCredentialsEmail(eq("canvascafe2@gmail.com"), eq("Ahmed Waheed"), anyString(), eq("CafeQR@2764"));
+        ArgumentCaptor<String> passwordCaptor = ArgumentCaptor.forClass(String.class);
+        verify(emailService).sendWelcomeCredentialsEmail(eq("canvascafe2@gmail.com"), eq("Ahmed Waheed"), anyString(), passwordCaptor.capture());
+        assertThat(passwordCaptor.getValue())
+                .hasSize(12)
+                .isNotEqualTo("CafeQR@2764")
+                .doesNotContain("2764");
         verify(emailService).sendAdminOrderNotification(eq("pnriyas50@gmail.com"), anyString(), anyString());
+        verify(emailService).sendAdminOrderNotification(eq("cafeqrllp@gmail.com"), anyString(), anyString());
 
         // Webhook arrives right after browser verification -> must be a clean no-op
         when(hardwareOrderRepository.findByRazorpayPaymentId("pay_mv_1")).thenReturn(Optional.of(pending));
@@ -243,5 +259,140 @@ class HardwareOrderServiceTest {
         assertThat(status.get("status")).isEqualTo("PAID");
         assertThat(status.get("provisioned")).isEqualTo(true);
         assertThat(status).doesNotContainKeys("email", "customerEmail", "phone", "customerPhone");
+    }
+
+    @Test
+    void createPayment_withSelectedModules_deduplicatesAndComputesServerTotals() {
+        when(razorpayService.createOrder(eq(499700L), eq("INR"), anyString(), anyMap()))
+                .thenReturn(RazorpayOrderResponse.builder()
+                        .orderId("order_in_addons")
+                        .amount(499700L)
+                        .currency("INR")
+                        .keyId("rzp_test_123")
+                        .build());
+
+        CreateHardwareOrderRequest inrReq = CreateHardwareOrderRequest.builder()
+                .planId("SOFTWARE_ONLY")
+                .currency("INR")
+                .selectedModules(List.of("KOT", "INVENTORY", "kot", "TABLE_QR"))
+                .customer(CustomerDetailsDto.builder()
+                        .name("Riyas")
+                        .phone("9876543210")
+                        .email("riyas@example.com")
+                        .country("IN")
+                        .build())
+                .build();
+
+        Map<String, Object> inrRes = service.createPayment(inrReq);
+        assertThat(inrRes.get("amount")).isEqualTo(499700L);
+        assertThat(inrRes.get("selectedModules")).isEqualTo(List.of("KOT", "INVENTORY"));
+
+        when(razorpayService.createOrder(eq(6200L), eq("USD"), anyString(), anyMap()))
+                .thenReturn(RazorpayOrderResponse.builder()
+                        .orderId("order_usd_addons")
+                        .amount(6200L)
+                        .currency("USD")
+                        .keyId("rzp_test_123")
+                        .build());
+
+        CreateHardwareOrderRequest usdReq = CreateHardwareOrderRequest.builder()
+                .planId("SOFTWARE_ONLY")
+                .currency("USD")
+                .selectedModules(List.of("KOT", "INVENTORY"))
+                .customer(CustomerDetailsDto.builder()
+                        .name("Alex")
+                        .phone("5551234567")
+                        .email("alex@example.com")
+                        .country("US")
+                        .dialCode("+1")
+                        .build())
+                .build();
+
+        Map<String, Object> usdRes = service.createPayment(usdReq);
+        assertThat(usdRes.get("amount")).isEqualTo(6200L);
+        assertThat(usdRes.get("currency")).isEqualTo("USD");
+    }
+
+    @Test
+    void createPayment_withInvalidModule_throwsBusinessException() {
+        CreateHardwareOrderRequest req = CreateHardwareOrderRequest.builder()
+                .planId("SOFTWARE_ONLY")
+                .selectedModules(List.of("FAKE_MODULE"))
+                .customer(CustomerDetailsDto.builder()
+                        .name("Riyas")
+                        .phone("9876543210")
+                        .email("riyas@example.com")
+                        .country("IN")
+                        .build())
+                .build();
+
+        assertThatThrownBy(() -> service.createPayment(req))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("Invalid add-on module");
+    }
+
+    @Test
+    void verifyPayment_provisionsSelectedModulesWithCorrectScope() {
+        HardwareOrder pending = HardwareOrder.builder()
+                .id(UUID.randomUUID())
+                .planId("SOFTWARE_ONLY")
+                .planName("CafeQR POS Software Only (1 Year)")
+                .selectedModules("KOT,CREDIT_LEDGER,INVENTORY")
+                .customerName("Neha")
+                .customerPhone("+919876543210")
+                .customerEmail("neha@example.com")
+                .businessName("Brew House")
+                .country("IN")
+                .timezone("Asia/Kolkata")
+                .localCurrencyCode("INR")
+                .razorpayOrderId("order_mod_1")
+                .amountPaise(549600L)
+                .currency("INR")
+                .status("PENDING")
+                .build();
+
+        when(razorpayService.verifyPaymentSignature("order_mod_1", "pay_mod_1", "sig_mod")).thenReturn(true);
+        when(hardwareOrderRepository.findByRazorpayOrderIdForUpdate("order_mod_1")).thenReturn(Optional.of(pending));
+        when(hardwareOrderRepository.findByRazorpayPaymentId("pay_mod_1")).thenReturn(Optional.empty());
+        when(userRepository.findByEmail("neha@example.com")).thenReturn(Optional.empty());
+
+        UUID clientId = UUID.randomUUID();
+        UUID orgId = UUID.randomUUID();
+        when(clientRepository.save(any(Client.class))).thenAnswer(inv -> {
+            Client c = inv.getArgument(0);
+            c.setId(clientId);
+            return c;
+        });
+        when(organizationRepository.save(any(Organization.class))).thenAnswer(inv -> {
+            Organization o = inv.getArgument(0);
+            o.setId(orgId);
+            return o;
+        });
+        when(clientSubscriptionModuleRepository.findByClientIdAndOrgIdAndModuleName(any(), any(), any()))
+                .thenReturn(Optional.empty());
+        when(clientSubscriptionModuleRepository.findByClientIdAndModuleName(any(), any()))
+                .thenReturn(Optional.empty());
+
+        service.verifyPayment(VerifyHardwareOrderRequest.builder()
+                .razorpayOrderId("order_mod_1")
+                .razorpayPaymentId("pay_mod_1")
+                .razorpaySignature("sig_mod")
+                .build());
+
+        ArgumentCaptor<ClientSubscriptionModule> modCaptor = ArgumentCaptor.forClass(ClientSubscriptionModule.class);
+        verify(clientSubscriptionModuleRepository, times(3)).save(modCaptor.capture());
+        List<ClientSubscriptionModule> savedMods = modCaptor.getAllValues();
+
+        assertThat(savedMods).anyMatch(m -> m.getModuleName() == ModuleName.KOT && orgId.equals(m.getOrgId()) && m.getAnnualPricePaise() == 49900L);
+        assertThat(savedMods).anyMatch(m -> m.getModuleName() == ModuleName.INVENTORY && orgId.equals(m.getOrgId()) && m.getAnnualPricePaise() == 199900L);
+        assertThat(savedMods).anyMatch(m -> m.getModuleName() == ModuleName.CREDIT_LEDGER && m.getOrgId() == null && m.getAnnualPricePaise() == 49900L);
+    }
+
+    @Test
+    void generateSecurePassword_isRandomAndMeetsComplexity() {
+        String p1 = HardwareOrderService.generateSecurePassword();
+        String p2 = HardwareOrderService.generateSecurePassword();
+        assertThat(p1).hasSize(12).matches(".*[A-Z].*").matches(".*[a-z].*").matches(".*[0-9].*").matches(".*[@#$%].*");
+        assertThat(p2).hasSize(12).isNotEqualTo(p1);
     }
 }
