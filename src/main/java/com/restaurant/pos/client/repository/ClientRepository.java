@@ -19,7 +19,10 @@ public interface ClientRepository extends JpaRepository<Client, UUID> {
     java.util.Optional<Client> findFirstByPhone(String phone);
     java.util.Optional<Client> findFirstByWhatsappNumber(String whatsappNumber);
     @Query("SELECT c FROM Client c WHERE c.phone = :p OR c.whatsappNumber = :p")
-    Optional<Client> findFirstByAnyPhone(@Param("p") String phone);
+    java.util.List<Client> findAllByAnyPhone(@Param("p") String phone);
+    default Optional<Client> findFirstByAnyPhone(String phone) {
+        return findAllByAnyPhone(phone).stream().findFirst();
+    }
 
     Optional<Client> findFirstByEmailIgnoreCase(String email);
 
