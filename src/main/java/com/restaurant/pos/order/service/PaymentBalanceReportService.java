@@ -202,7 +202,16 @@ public class PaymentBalanceReportService {
                 if (terminalId != null && !terminalId.equals(e.getTerminalId())) {
                     continue;
                 }
-                record(buckets, normalizeKey(e.getPaymentMethod()), safe(e.getAmount()), Flow.EXPENSE, dp);
+                List<PaymentSplit> entered = isMixedOrComposite(normalizeKey(e.getPaymentMethod()))
+                        ? expenseSplits(e.getId())
+                        : List.of();
+                if (entered.isEmpty()) {
+                    record(buckets, normalizeKey(e.getPaymentMethod()), safe(e.getAmount()), Flow.EXPENSE, dp);
+                } else {
+                    for (PaymentSplit split : entered) {
+                        record(buckets, normalizeKey(split.getPaymentMethod()), safe(split.getAmount()), Flow.EXPENSE, dp);
+                    }
+                }
             }
         }
 
@@ -425,6 +434,14 @@ public class PaymentBalanceReportService {
             acc.isConfigured = true;
             buckets.put(key, acc);
         }
+    }
+
+    /** Cash/online amounts entered on a mixed expense. */
+    private List<PaymentSplit> expenseSplits(UUID expenseId) {
+        return paymentRepository.findByExpenseId(expenseId).stream()
+                .filter(this::isActivePayment)
+                .flatMap(p -> paymentSplitRepository.findByPaymentIdOrderByCreatedAtAsc(p.getId()).stream())
+                .toList();
     }
 
     private void record(Map<String, Accumulator> buckets, String key, BigDecimal amount, Flow flow, int dp) {

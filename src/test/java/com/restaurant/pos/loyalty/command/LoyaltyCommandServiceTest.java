@@ -203,4 +203,45 @@ class LoyaltyCommandServiceTest {
         assertThat(reversal.getBalanceAfter()).isZero();
         assertThat(account.getCurrentPoints()).isZero();
     }
+
+    @Test
+    void editingASale_reversesItsEarnAndCarriesTheRedemptionToTheRevision() {
+        CustomerLoyalty account = accountAtBranchA(60);
+        UUID revisionId = UUID.randomUUID();
+        LoyaltyTransaction earn = ledger(account, LoyaltyTransactionType.EARN, 10);
+        LoyaltyTransaction redeem = ledger(account, LoyaltyTransactionType.REDEEM, -50);
+        when(transactionRepository.findByOrderIdAndClientId(orderId, clientId)).thenReturn(List.of(earn, redeem));
+
+        service.moveToRevision(orderId, revisionId, clientId, branchB, true);
+
+        // 60 - 10 earned on the old bill; the 50 redeemed stay spent, now against the revision.
+        assertThat(account.getCurrentPoints()).isEqualTo(50);
+        ArgumentCaptor<LoyaltyTransaction> saved = ArgumentCaptor.forClass(LoyaltyTransaction.class);
+        verify(transactionRepository, atLeastOnce()).save(saved.capture());
+        assertThat(saved.getAllValues())
+                .filteredOn(t -> revisionId.equals(t.getOrderId()))
+                .singleElement()
+                .satisfies(t -> {
+                    assertThat(t.getTransactionType()).isEqualTo(LoyaltyTransactionType.REDEEM);
+                    assertThat(t.getPoints()).isEqualTo(-50);
+                });
+    }
+
+    @Test
+    void editingASale_withoutKeepingTheRedemption_returnsThePoints() {
+        CustomerLoyalty account = accountAtBranchA(60);
+        LoyaltyTransaction redeem = ledger(account, LoyaltyTransactionType.REDEEM, -50);
+        when(transactionRepository.findByOrderIdAndClientId(orderId, clientId)).thenReturn(List.of(redeem));
+
+        service.moveToRevision(orderId, UUID.randomUUID(), clientId, branchB, false);
+
+        assertThat(account.getCurrentPoints()).isEqualTo(110);
+    }
+
+    private LoyaltyTransaction ledger(CustomerLoyalty account, LoyaltyTransactionType type, int points) {
+        return LoyaltyTransaction.builder()
+                .id(UUID.randomUUID()).customerLoyaltyId(account.getId()).customerId(customerId)
+                .clientId(clientId).orgId(branchB).orderId(orderId)
+                .transactionType(type).points(points).build();
+    }
 }

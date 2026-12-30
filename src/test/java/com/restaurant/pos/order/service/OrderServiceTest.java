@@ -2042,4 +2042,54 @@ class OrderServiceTest {
                 assertThat(oldVoid.getTotalAmount()).isEqualByComparingTo("80.00");
                 verify(invoiceRepository, never()).save(oldVoid);
         }
+
+        @Test
+        void editingSaleWithRedeemedPoints_keepsTheDiscountAndMovesTheLoyaltyLedger() {
+                UUID orderId = UUID.randomUUID();
+                UUID tableId = UUID.randomUUID();
+                UUID productId = UUID.randomUUID();
+                Order original = editableOrderWithTable(orderId, tableId, productId);
+                when(customerRepository.findByIdAndClientId(any(), eq(clientId)))
+                                .thenAnswer(invocation -> {
+                                        Customer customer = new Customer();
+                                        customer.setId(invocation.getArgument(0));
+                                        return Optional.of(customer);
+                                });
+                when(customerRepository.save(any(Customer.class))).thenAnswer(invocation -> invocation.getArgument(0));
+                original.setCustomerId(UUID.randomUUID());
+                original.setRedeemPoints(50);
+                original.setLoyaltyAmount(new BigDecimal("5.00"));
+
+                Order revised = orderService.updateOrder(orderId,
+                                revisionUpdates(tableId, productId, "KITCHEN", "PENDING"));
+
+                assertThat(revised.getRedeemPoints()).isEqualTo(50);
+                assertThat(revised.getLoyaltyAmount()).isEqualByComparingTo("5.00");
+                verify(loyaltyCommandService).moveToRevision(orderId, revised.getId(), clientId, orgId, true);
+        }
+
+        @Test
+        void editingSaleToAnotherCustomer_dropsTheRedemption() {
+                UUID orderId = UUID.randomUUID();
+                UUID tableId = UUID.randomUUID();
+                UUID productId = UUID.randomUUID();
+                Order original = editableOrderWithTable(orderId, tableId, productId);
+                when(customerRepository.findByIdAndClientId(any(), eq(clientId)))
+                                .thenAnswer(invocation -> {
+                                        Customer customer = new Customer();
+                                        customer.setId(invocation.getArgument(0));
+                                        return Optional.of(customer);
+                                });
+                when(customerRepository.save(any(Customer.class))).thenAnswer(invocation -> invocation.getArgument(0));
+                original.setCustomerId(UUID.randomUUID());
+                original.setRedeemPoints(50);
+                original.setLoyaltyAmount(new BigDecimal("5.00"));
+                Order updates = revisionUpdates(tableId, productId, "KITCHEN", "PENDING");
+                updates.setCustomerId(UUID.randomUUID());
+
+                Order revised = orderService.updateOrder(orderId, updates);
+
+                assertThat(revised.getLoyaltyAmount()).isNull();
+                verify(loyaltyCommandService).moveToRevision(orderId, revised.getId(), clientId, orgId, false);
+        }
 }

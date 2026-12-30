@@ -48,6 +48,7 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -329,7 +330,13 @@ public class ExpenseService {
         int revision = oldExpense.getRevisionNumber() != null ? oldExpense.getRevisionNumber() : 0;
         boolean amountChanged = oldExpense.getAmount().compareTo(request.getAmount()) != 0;
         boolean scopeChanged = !Objects.equals(oldExpense.getOrgId(), targetScope.orgId());
-        boolean paymentChainChanged = amountChanged || scopeChanged;
+        boolean methodChanged = !normalizePaymentMethod(oldExpense.getPaymentMethod())
+                .equals(normalizePaymentMethod(request.getPaymentMethod()));
+        boolean dateChanged = request.getExpenseDate() != null && oldExpense.getExpenseDate() != null
+                && !request.getExpenseDate().truncatedTo(ChronoUnit.SECONDS)
+                        .equals(oldExpense.getExpenseDate().truncatedTo(ChronoUnit.SECONDS));
+        boolean paymentChainChanged = amountChanged || scopeChanged || methodChanged || dateChanged
+                || splitChanged(id, request);
 
         log.info("Updating expense | id={} | amountChanged={} | keyPresent={}", id, amountChanged, hasIdempotencyKey);
 
@@ -775,6 +782,27 @@ public class ExpenseService {
         private String cacheKeyPart() {
             return orgId == null ? "GLOBAL" : orgId.toString();
         }
+    }
+
+    private boolean splitChanged(UUID expenseId, UpdateExpenseRequest request) {
+        if (!"MIXED".equals(normalizePaymentMethod(request.getPaymentMethod()))) {
+            return false;
+        }
+        BigDecimal cash = BigDecimal.ZERO;
+        BigDecimal online = BigDecimal.ZERO;
+        for (Payment payment : paymentRepository.findByExpenseId(expenseId)) {
+            for (com.restaurant.pos.order.domain.PaymentSplit split : paymentSplitRepository
+                    .findByPaymentIdOrderByCreatedAtAsc(payment.getId())) {
+                if ("CASH".equalsIgnoreCase(split.getPaymentMethod())) {
+                    cash = split.getAmount();
+                } else if ("ONLINE".equalsIgnoreCase(split.getPaymentMethod())) {
+                    online = split.getAmount();
+                }
+            }
+        }
+        BigDecimal newCash = request.getCashAmount() != null ? request.getCashAmount() : BigDecimal.ZERO;
+        BigDecimal newOnline = request.getOnlineAmount() != null ? request.getOnlineAmount() : BigDecimal.ZERO;
+        return cash.compareTo(newCash) != 0 || online.compareTo(newOnline) != 0;
     }
 
     private ExpenseResponse populateSplits(ExpenseResponse response, UUID expenseId) {

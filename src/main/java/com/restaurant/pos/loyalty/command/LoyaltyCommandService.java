@@ -431,6 +431,54 @@ public class LoyaltyCommandService {
         }
     }
 
+    /**
+     * Editing a sale replaces it with a new order. The old order's points are reversed (the revision
+     * earns again when it settles). With {@code keepRedemption} the points already redeemed stay spent
+     * and are recorded against the revision, without re-checking today's redemption rules.
+     */
+    @Transactional
+    public void moveToRevision(UUID oldOrderId, UUID newOrderId, UUID clientId, UUID orgId,
+            boolean keepRedemption) {
+        List<LoyaltyTransaction> originals = transactionRepository.findByOrderIdAndClientId(oldOrderId, clientId);
+        Set<UUID> reversedIds = originals.stream()
+                .map(LoyaltyTransaction::getReferenceTransactionId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        List<LoyaltyTransaction> redemptions = originals.stream()
+                .filter(t -> t.getTransactionType() == LoyaltyTransactionType.REDEEM)
+                .filter(t -> !reversedIds.contains(t.getId()))
+                .toList();
+
+        reverseOrderTransactions(oldOrderId, clientId, orgId);
+        if (!keepRedemption) {
+            return;
+        }
+
+        for (LoyaltyTransaction redemption : redemptions) {
+            CustomerLoyalty account = accountRepository.findByIdForUpdate(redemption.getCustomerLoyaltyId())
+                    .orElse(null);
+            if (account == null) {
+                continue;
+            }
+            account.debitPoints(Math.abs(redemption.getPoints()));
+            accountRepository.save(account);
+            syncCustomerEntityPoints(redemption.getCustomerId(), account.getCurrentPoints());
+            transactionRepository.save(LoyaltyTransaction.builder()
+                    .customerLoyaltyId(account.getId())
+                    .customerId(redemption.getCustomerId())
+                    .clientId(clientId)
+                    .orgId(redemption.getOrgId())
+                    .programId(redemption.getProgramId())
+                    .orderId(newOrderId)
+                    .transactionType(LoyaltyTransactionType.REDEEM)
+                    .points(redemption.getPoints())
+                    .balanceAfter(account.getCurrentPoints())
+                    .remarks("Redemption carried over to the edited order")
+                    .createdAt(redemption.getCreatedAt())
+                    .build());
+        }
+    }
+
     private Instant resolveTransactionTime(UUID orderId) {
         if (orderId == null || orderRepository == null) {
             return Instant.now();

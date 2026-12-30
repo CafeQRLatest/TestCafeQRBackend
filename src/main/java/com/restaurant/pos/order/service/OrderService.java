@@ -2973,6 +2973,18 @@ public class OrderService {
                 newOrder.addLine(copy);
             }
         }
+        // Redeemed points stay on the edited sale unless it is cancelled, put on credit or
+        // handed to another customer. Set before the totals so the discount is still applied.
+        boolean keepRedemption = isSaleOrder(newOrder)
+                && oldOrder.getRedeemPoints() != null && oldOrder.getRedeemPoints() > 0
+                && !customerSwitched
+                && !"CANCELLED".equalsIgnoreCase(newOrder.getOrderStatus())
+                && !Boolean.TRUE.equals(newOrder.getIsCredit());
+        if (keepRedemption) {
+            newOrder.setRedeemPoints(oldOrder.getRedeemPoints());
+            newOrder.setLoyaltyAmount(oldOrder.getLoyaltyAmount());
+        }
+
         hydrateOrderLines(newOrder);
         recalculateOrderTotals(newOrder);
         prepareCreditCustomer(newOrder, Boolean.TRUE.equals(newOrder.getIsCredit()));
@@ -3009,6 +3021,10 @@ public class OrderService {
         calculateKotDelta(oldOrderSnapshot, newOrder, addedLines, removedLines);
 
         Order saved = orderRepository.saveAndFlush(newOrder);
+        if (isSaleOrder(saved)) {
+            loyaltyCommandService.moveToRevision(id, saved.getId(), saved.getClientId(), saved.getOrgId(),
+                    keepRedemption);
+        }
         linkCustomersToSavedOrder(saved);
 
         saved.setRoundOffAmount(newOrder.getRoundOffAmount());
