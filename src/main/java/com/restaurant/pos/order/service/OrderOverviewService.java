@@ -41,6 +41,8 @@ import java.util.*;
 public class OrderOverviewService {
 
     private static final Duration MAX_RANGE = Duration.ofDays(400);
+    /** Same allowance settlement uses when matching a payment to its bill. */
+    private static final BigDecimal PAID_TOLERANCE = new BigDecimal("0.05");
     private static final Duration HOURLY_TREND_LIMIT = Duration.ofHours(36);
     private static final java.util.regex.Pattern TZ_NAME =
             java.util.regex.Pattern.compile("^[A-Za-z_]+(/[A-Za-z0-9_+\\-]+)*$");
@@ -67,11 +69,35 @@ public class OrderOverviewService {
             "AND COALESCE(UPPER(o.order_status), '') NOT IN ('VOID', 'VOIDED', 'MERGED') " +
             "AND o.order_no NOT LIKE '%\\_VOID\\_%' ESCAPE '\\' ";
 
+    /** What the customer pays: includes round-off and loyalty ({@code total_amount} is the figure before both). */
+    static final String PAYABLE = "COALESCE(o.grand_total, o.total_amount, 0)";
+
+    private static final String ACTIVE_PAYMENT =
+            "UPPER(COALESCE(p.isactive, 'Y')) <> 'N' AND UPPER(COALESCE(p.doc_status, '')) NOT IN ('VOID', 'VOIDED') ";
+    private static final String ACTIVE_ALLOCATION =
+            "UPPER(COALESCE(al.isactive, 'Y')) <> 'N' AND UPPER(COALESCE(al.status, '')) NOT IN ('VOID', 'VOIDED') ";
+
     /**
-     * Payment-method breakdown, same rules as the Payment Breakdown report (ReportService#getPaymentBreakdown):
-     * COMPLETED orders only; every active (not inactive / voided) payment counts, using the amount actually
-     * paid; split lines are used when present, MIXED without splits is halved CASH / ONLINE; completed orders
-     * with no active payment fall back to CREDIT (credit sale) or UNASSIGNED at the grand total.
+     * Money actually applied to orders, as (order_id, payment_id, amt). Allocations are authoritative: a
+     * credit settlement receipt has no order of its own, or pays several. Payments that were never
+     * allocated count against their own order.
+     *
+     * @param orderFilter SQL following the order id column, e.g. {@code "= o.id "}
+     */
+    static String appliedPaymentsSql(String orderFilter) {
+        return "SELECT al.order_id, al.payment_id, al.allocated_amount AS amt " +
+               "FROM payment_allocations al JOIN payments p ON p.id = al.payment_id " +
+               "WHERE al.order_id " + orderFilter + "AND " + ACTIVE_ALLOCATION + "AND " + ACTIVE_PAYMENT +
+               "UNION ALL SELECT p.order_id, p.id, COALESCE(p.amount_paid, 0) FROM payments p " +
+               "WHERE p.order_id " + orderFilter + "AND " + ACTIVE_PAYMENT +
+               "AND NOT EXISTS (SELECT 1 FROM payment_allocations x WHERE x.payment_id = p.id) ";
+    }
+
+    /**
+     * Payment-method breakdown of COMPLETED orders: only the money applied to each order counts (see
+     * {@link #appliedPaymentsSql}); split lines are used when present (scaled when only part of the payment
+     * belongs to the order), MIXED without splits is halved CASH / ONLINE, and whatever is still unpaid is
+     * shown as CREDIT (credit sale) or UNASSIGNED.
      * Needs CTE {@code a} with id, sg, is_credit, gt (and terminal_id when withTerminal) and parameter :dp.
      * Defines CTEs {@code ap} and {@code pay_rows}(method, total [, terminal_id]); the caller must
      * read pay_rows with {@code WHERE total > 0}.
@@ -81,21 +107,22 @@ public class OrderOverviewService {
         String at = withTerminal ? "a.terminal_id, " : "";
         String noSplit = "NOT EXISTS (SELECT 1 FROM payment_splits s0 WHERE s0.payment_id = ap.id) ";
         return ", ap AS ( " +
-               "  SELECT p.id, p.order_id, " + at +
+               "  SELECT p.id, src.order_id, " + at +
                "         UPPER(COALESCE(NULLIF(TRIM(p.payment_method), ''), 'UNASSIGNED')) AS pm, " +
-               "         COALESCE(p.amount_paid, 0) AS amt " +
-               "  FROM payments p JOIN a ON a.id = p.order_id " +
-               "  WHERE a.sg = 'COMPLETED' AND UPPER(COALESCE(p.isactive, 'Y')) <> 'N' " +
-               "    AND UPPER(COALESCE(p.doc_status, '')) NOT IN ('VOID', 'VOIDED') " +
+               "         src.amt, COALESCE(p.amount_paid, 0) AS paid " +
+               "  FROM (" + appliedPaymentsSql("IN (SELECT id FROM a WHERE sg = 'COMPLETED') ") + ") src " +
+               "  JOIN payments p ON p.id = src.payment_id JOIN a ON a.id = src.order_id " +
                "), pay_rows AS ( " +
                "  SELECT " + (withTerminal ? "ap.terminal_id, " : "") + "UPPER(COALESCE(NULLIF(TRIM(s.payment_method), ''), 'UNASSIGNED')) AS method, " +
-               "         COALESCE(s.amount, 0) AS total " +
+               "         CASE WHEN ap.paid = ap.amt OR ap.paid = 0 THEN COALESCE(s.amount, 0) " +
+               "              ELSE ROUND(COALESCE(s.amount, 0) * ap.amt / ap.paid, :dp) END AS total " +
                "  FROM ap JOIN payment_splits s ON s.payment_id = ap.id " +
                "  UNION ALL SELECT " + t + "pm, amt FROM ap WHERE pm <> 'MIXED' AND " + noSplit +
                "  UNION ALL SELECT " + t + "'CASH', ROUND(amt / 2, :dp) FROM ap WHERE pm = 'MIXED' AND " + noSplit +
                "  UNION ALL SELECT " + t + "'ONLINE', amt - ROUND(amt / 2, :dp) FROM ap WHERE pm = 'MIXED' AND " + noSplit +
-               "  UNION ALL SELECT " + at + "CASE WHEN a.is_credit THEN 'CREDIT' ELSE 'UNASSIGNED' END, a.gt " +
-               "  FROM a WHERE a.sg = 'COMPLETED' AND NOT EXISTS (SELECT 1 FROM ap WHERE ap.order_id = a.id) " +
+               "  UNION ALL SELECT " + at + "CASE WHEN a.is_credit THEN 'CREDIT' ELSE 'UNASSIGNED' END, " +
+               "         a.gt - COALESCE((SELECT SUM(ap.amt) FROM ap WHERE ap.order_id = a.id), 0) " +
+               "  FROM a WHERE a.sg = 'COMPLETED' " +
                ") ";
     }
 
@@ -217,7 +244,7 @@ public class OrderOverviewService {
 
         StringBuilder sql = new StringBuilder();
         sql.append("WITH f AS MATERIALIZED ( ")
-           .append("  SELECT o.id, COALESCE(o.total_amount, 0) AS amt, COALESCE(o.grand_total, 0) AS gt, ")
+           .append("  SELECT o.id, ").append(PAYABLE).append(" AS amt, ").append(PAYABLE).append(" AS gt, ")
            .append("  COALESCE(o.is_credit, false) AS is_credit, ")
            .append(STATUS_GROUP).append(" AS sg, ")
            .append(FULFILLMENT_GROUP).append(" AS ff, ")
@@ -288,7 +315,8 @@ public class OrderOverviewService {
         String dir = "asc".equalsIgnoreCase(query.getDir()) ? "ASC" : "DESC";
 
         String sql = "SELECT o.id, o.order_no, o.order_status, o.order_date, " +
-                STATUS_GROUP + " AS sg, COALESCE(o.total_amount, 0) AS amt, " +
+                STATUS_GROUP + " AS sg, " + PAYABLE + " AS amt, " +
+                "(SELECT COALESCE(SUM(x.amt), 0) FROM (" + appliedPaymentsSql("= o.id ") + ") x) AS paid, " +
                 userName("cu", "o.created_by") + " AS created_name, " +
                 userName("uu", "o.updated_by") + " AS updated_name " +
                 "FROM orders o " +
@@ -310,6 +338,10 @@ public class OrderOverviewService {
                     .status(rs.getString("sg"))
                     .originalStatus(rs.getString("order_status"))
                     .totalAmount(nz(rs.getBigDecimal("amt")))
+                    .paidAmount(nz(rs.getBigDecimal("paid")))
+                    .paymentStatus("SALE".equals(scope.orderType())
+                            ? paymentState(rs.getString("sg"), nz(rs.getBigDecimal("amt")), nz(rs.getBigDecimal("paid")))
+                            : null)
                     .createdBy(rs.getString("created_name"))
                     .updatedBy(rs.getString("updated_name"))
                     .orderDate(ts == null ? null : ts.toInstant())
@@ -331,6 +363,13 @@ public class OrderOverviewService {
     // ─────────────────────────────────────────────────────────────────────
     // Helpers
     // ─────────────────────────────────────────────────────────────────────
+
+    /** Worked out from the money applied, not the stored flag; null for cancelled orders. */
+    static String paymentState(String statusGroup, BigDecimal payable, BigDecimal paid) {
+        if ("CANCELLED".equals(statusGroup)) return null;
+        if (payable.subtract(paid).compareTo(PAID_TOLERANCE) <= 0) return "PAID";
+        return paid.signum() > 0 ? "PARTIAL" : "UNPAID";
+    }
 
     /** Display name resolution matching OrderDtoMapper#resolveUserDisplayName. */
     private static String userName(String alias, String column) {

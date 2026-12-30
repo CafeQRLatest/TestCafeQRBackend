@@ -23,5 +23,9 @@ public class OrderOverviewRowDto {
     private String createdBy;
     private String updatedBy;
     private BigDecimal totalAmount;
+    /** Money applied to this order so far. */
+    private BigDecimal paidAmount;
+    /** Sales only: PAID / PARTIAL / UNPAID; null for cancelled orders and purchases. */
+    private String paymentStatus;
     private Instant orderDate;
 }

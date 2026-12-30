@@ -21,6 +21,10 @@ public interface PaymentAllocationRepository extends JpaRepository<PaymentAlloca
 
     List<PaymentAllocation> findByOrderId(UUID orderId);
 
+    List<PaymentAllocation> findByOrderIdIn(Collection<UUID> orderIds);
+
+    List<PaymentAllocation> findByPaymentIdIn(Collection<UUID> paymentIds);
+
     List<PaymentAllocation> findByInvoiceId(UUID invoiceId);
 
     List<PaymentAllocation> findByOrderIdAndIsactive(UUID orderId, String isactive);

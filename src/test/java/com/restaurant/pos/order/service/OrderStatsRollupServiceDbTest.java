@@ -1,6 +1,12 @@
 package com.restaurant.pos.order.service;
 
+import com.restaurant.pos.client.repository.TerminalRepository;
+import com.restaurant.pos.common.service.BranchContextService;
 import com.restaurant.pos.common.service.CurrencyScaleService;
+import com.restaurant.pos.common.tenant.TenantContext;
+import com.restaurant.pos.order.dto.report.OrderOverviewQuery;
+import com.restaurant.pos.order.dto.report.OrderOverviewResponse;
+import com.restaurant.pos.order.dto.report.OrderOverviewRowDto;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -42,8 +48,9 @@ class OrderStatsRollupServiceDbTest {
         dataSource = new SingleConnectionDataSource(System.getProperty("billtest.url"),
                 System.getProperty("billtest.user"), "", true);
         jdbc = new NamedParameterJdbcTemplate(dataSource);
-        sql("INSERT INTO clients (id) VALUES (:id)", Map.of("id", clientId));
-        sql("INSERT INTO organizations (id) VALUES (:id)", Map.of("id", orgId));
+        sql("INSERT INTO clients (id, created_at, updated_at) VALUES (:id, now(), now())", Map.of("id", clientId));
+        sql("INSERT INTO organizations (id, client_id, created_at, updated_at) VALUES (:id, :c, now(), now())",
+                Map.of("id", orgId, "c", clientId));
         CurrencyScaleService scale = mock(CurrencyScaleService.class);
         when(scale.decimalPlaces(any(), any())).thenReturn(2);
         service = new OrderStatsRollupService(jdbc, new DataSourceTransactionManager(dataSource), scale);
@@ -102,4 +109,110 @@ class OrderStatsRollupServiceDbTest {
         assertThat(byMethod).containsOnly(
                 Map.entry("CASH", new BigDecimal("85.00")), Map.entry("ONLINE", new BigDecimal("40.00")));
     }
+    private void allocation(UUID paymentId, UUID orderId, String amount) {
+        sql("INSERT INTO payment_allocations (id, client_id, org_id, payment_id, order_id, allocated_amount, status, isactive) "
+                + "VALUES (:id, :c, :o, :p, :order, :a, 'POSTED', 'Y')",
+                Map.of("id", UUID.randomUUID(), "c", clientId, "o", orgId, "p", paymentId, "order", orderId,
+                        "a", new BigDecimal(amount)));
+    }
+
+    /** A settlement receipt is not tied to one order: only its allocations say what it paid. */
+    private UUID receipt(String method, String amount) {
+        UUID id = UUID.randomUUID();
+        sql("INSERT INTO payments (id, client_id, org_id, payment_method, amount_paid, isactive) "
+                + "VALUES (:id, :c, :o, :m, :a, 'Y')",
+                Map.of("id", id, "c", clientId, "o", orgId, "m", method, "a", new BigDecimal(amount)));
+        return id;
+    }
+
+    private UUID creditOrder(String orderNo, String total) {
+        UUID id = order(orderNo, total);
+        sql("UPDATE orders SET is_credit = true, payment_status = 'PARTIAL' WHERE id = :id", Map.of("id", id));
+        return id;
+    }
+
+    private Map<String, BigDecimal> rollUp(String kind) {
+        assertThat(service.recomputeDay(new OrderStatsRollupService.Branch(clientId, orgId, "UTC"), day)).isTrue();
+        Map<String, BigDecimal> out = new LinkedHashMap<>();
+        jdbc.query("SELECT COALESCE(k, '') AS k, SUM(total) AS total FROM order_stats_daily WHERE client_id = :c "
+                        + "AND org_id = :o AND stat_date = :d AND kind = :kind GROUP BY k ORDER BY k",
+                new MapSqlParameterSource().addValue("c", clientId).addValue("o", orgId).addValue("kind", kind)
+                        .addValue("d", java.sql.Date.valueOf(day)),
+                rs -> { out.put(rs.getString("k"), rs.getBigDecimal("total")); });
+        return out;
+    }
+
+    @Test
+    void salesTotalIncludesRoundOff() {
+        UUID id = order("RO-1", "100.00");
+        sql("UPDATE orders SET total_amount = 100.40 WHERE id = :id", Map.of("id", id));
+        payment(id, "CASH", "100.00");
+
+        assertThat(rollUp("KPI")).containsOnly(Map.entry("", new BigDecimal("100.00")));
+    }
+
+    @Test
+    void unpaidPartOfAPartlyPaidCreditOrderStaysAsCredit() {
+        UUID id = creditOrder("C-1", "250.00");
+        allocation(payment(id, "CASH", "100.00"), id, "100.00");
+
+        assertThat(rollUp("PAYMENT")).containsOnly(
+                Map.entry("CASH", new BigDecimal("100.00")), Map.entry("CREDIT", new BigDecimal("150.00")));
+    }
+
+    @Test
+    void settlementReceiptIsCountedThroughItsAllocations() {
+        UUID first = creditOrder("C-2", "100.00");
+        UUID second = creditOrder("C-3", "50.00");
+        UUID receipt = receipt("UPI", "150.00");
+        allocation(receipt, first, "100.00");
+        allocation(receipt, second, "50.00");
+
+        assertThat(rollUp("PAYMENT")).containsOnly(Map.entry("UPI", new BigDecimal("150.00")));
+    }
+
+    @Test
+    void onlyTheAllocatedPartOfALargerReceiptCountsAndSplitTendersScale() {
+        UUID id = creditOrder("C-4", "50.00");
+        UUID receipt = payment(id, "MIXED", "200.00");
+        split(receipt, "CASH", "150.00");
+        split(receipt, "CARD", "50.00");
+        allocation(receipt, id, "50.00");
+
+        assertThat(rollUp("PAYMENT")).containsOnly(
+                Map.entry("CARD", new BigDecimal("12.50")), Map.entry("CASH", new BigDecimal("37.50")));
+    }
+
+    /** The live queries behind the screen: the table rows and the range summary. */
+    @Test
+    void liveTableAndSummaryShowPayableAmountAndPartPayment() {
+        UUID id = creditOrder("L-1", "250.00");
+        sql("UPDATE orders SET total_amount = 250.40 WHERE id = :id", Map.of("id", id));
+        allocation(payment(id, "CASH", "100.00"), id, "100.00");
+
+        CurrencyScaleService scale = mock(CurrencyScaleService.class);
+        when(scale.decimalPlaces(any(), any())).thenReturn(2);
+        OrderOverviewService overview = new OrderOverviewService(jdbc, mock(TerminalRepository.class),
+                mock(BranchContextService.class), scale, service);
+        OrderOverviewQuery query = new OrderOverviewQuery();
+        query.setFrom(day.atStartOfDay().toInstant(ZoneOffset.UTC));
+        query.setTo(day.atTime(23, 59).toInstant(ZoneOffset.UTC));
+
+        TenantContext.setCurrentTenant(clientId);
+        TenantContext.setCurrentOrg(orgId);
+        try {
+            OrderOverviewRowDto row = overview.getOrders(query).getContent().get(0);
+            assertThat(row.getTotalAmount()).isEqualByComparingTo("250.00");
+            assertThat(row.getPaidAmount()).isEqualByComparingTo("100.00");
+            assertThat(row.getPaymentStatus()).isEqualTo("PARTIAL");
+
+            OrderOverviewResponse summary = overview.getSummary(query);
+            assertThat(summary.getRevenue()).isEqualByComparingTo("250.00");
+            assertThat(summary.getByPayment()).extracting(b -> b.getKey() + "=" + b.getTotal().toPlainString())
+                    .containsExactlyInAnyOrder("CASH=100.00", "CREDIT=150.00");
+        } finally {
+            TenantContext.clear();
+        }
+    }
+
 }
