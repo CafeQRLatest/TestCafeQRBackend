@@ -71,6 +71,7 @@ class OrderServiceTest {
         private OrderRepository orderRepository;
         private InvoiceRepository invoiceRepository;
         private PaymentRepository paymentRepository;
+        private com.restaurant.pos.accounting.repository.PaymentAllocationRepository allocationRepository;
         private AccountingPostingService accountingPostingService;
         private DocumentSequenceService sequenceService;
         private CustomerRepository customerRepository;
@@ -92,6 +93,7 @@ class OrderServiceTest {
                 loyaltyCommandService = mock(com.restaurant.pos.loyalty.command.LoyaltyCommandService.class);
                 invoiceRepository = mock(InvoiceRepository.class);
                 paymentRepository = mock(PaymentRepository.class);
+                allocationRepository = mock(com.restaurant.pos.accounting.repository.PaymentAllocationRepository.class);
                 sequenceService = mock(DocumentSequenceService.class);
                 customerRepository = mock(CustomerRepository.class);
                 creditCustomerRepository = mock(CreditCustomerRepository.class);
@@ -123,7 +125,7 @@ class OrderServiceTest {
                                 invoiceRepository,
                                 paymentRepository,
                                 mock(PaymentSplitRepository.class),
-                                mock(com.restaurant.pos.accounting.repository.PaymentAllocationRepository.class),
+                                allocationRepository,
                                 accountingPostingService,
                                 mock(InventoryService.class),
                                 mock(com.restaurant.pos.inventory.repository.StockLedgerRepository.class),
@@ -1527,6 +1529,229 @@ class OrderServiceTest {
                 inOrder.verify(orderTableService).transferLinks(orderId, revised);
                 inOrder.verify(orderTableService).releaseAll(revised);
                 verify(orderTableService, never()).replacePrimary(any(), any());
+        }
+
+        @Test
+        void editingSyncedOrder_keepsOperationIdOnRevisionAndSuffixesVoidedOrder() {
+                UUID orderId = UUID.randomUUID();
+                UUID tableId = UUID.randomUUID();
+                UUID productId = UUID.randomUUID();
+                Order original = editableOrderWithTable(orderId, tableId, productId);
+                original.setSourceOperationId("op-1");
+
+                Order revised = orderService.updateOrder(orderId,
+                                revisionUpdates(tableId, productId, "KITCHEN", "PENDING"));
+
+                // uq_orders_client_source_operation covers VOID rows too: the two must differ.
+                assertThat(original.getSourceOperationId()).isEqualTo("op-1_VOID_0");
+                assertThat(revised.getSourceOperationId()).isEqualTo("op-1");
+        }
+
+        @Test
+        void editingSyncedOrder_suffixesOperationIdOfVoidedPayment() {
+                UUID orderId = UUID.randomUUID();
+                UUID tableId = UUID.randomUUID();
+                UUID productId = UUID.randomUUID();
+                Order original = editableOrderWithTable(orderId, tableId, productId);
+                original.setSourceOperationId("op-1");
+                Payment oldPayment = Payment.builder()
+                                .id(UUID.randomUUID())
+                                .orderId(orderId)
+                                .referenceNo("PAY-1")
+                                .sourceOperationId("op-1")
+                                .build();
+                when(paymentRepository.findByOrderId(orderId)).thenReturn(List.of(oldPayment));
+
+                orderService.updateOrder(orderId, revisionUpdates(tableId, productId, "KITCHEN", "PENDING"));
+
+                // idx_payments_client_source_op_id covers VOID rows too.
+                assertThat(oldPayment.getDocStatus()).isEqualTo("VOID");
+                assertThat(oldPayment.getSourceOperationId()).isEqualTo("op-1_VOID_0");
+        }
+
+        @Test
+        void splitPaymentsOfSyncedOrder_getDistinctOperationIds() {
+                UUID orderId = UUID.randomUUID();
+                Order order = Order.builder()
+                                .id(orderId)
+                                .orderType(OrderType.SALE)
+                                .grandTotal(new BigDecimal("30.00"))
+                                .sourceOperationId("op-1")
+                                .build();
+                order.setClientId(clientId);
+                order.setOrgId(orgId);
+                Invoice invoice = Invoice.builder().id(UUID.randomUUID()).totalAmount(new BigDecimal("30.00")).build();
+                when(invoiceRepository.findByOrderId(orderId)).thenReturn(List.of(invoice));
+                // Recorded at save time: the insert carries the values the entity has when it is saved.
+                List<String> idsAtSave = new java.util.ArrayList<>();
+                when(paymentRepository.save(any(Payment.class))).thenAnswer(invocation -> {
+                        Payment payment = invocation.getArgument(0);
+                        idsAtSave.add(payment.getSourceOperationId());
+                        return payment;
+                });
+                List<com.restaurant.pos.order.dto.OrderSettleRequest.PaymentSplitRequest> splits = new java.util.ArrayList<>();
+                for (String method : List.of("CASH", "CARD", "UPI")) {
+                        var split = new com.restaurant.pos.order.dto.OrderSettleRequest.PaymentSplitRequest();
+                        split.setPaymentMethod(method);
+                        split.setAmount(new BigDecimal("10.00"));
+                        splits.add(split);
+                }
+
+                orderService.generatePayment(order, "MIXED", null, new BigDecimal("30.00"), null, null, null, splits);
+
+                // Unique per client; the first keeps the order's own id so lookups by it still match.
+                assertThat(idsAtSave).containsExactly("op-1", "op-1_SPLIT_1", "op-1_SPLIT_2");
+        }
+
+        private static final String UNUSED_CREDIT_NOTE = "Unallocated credit overpayment (order revised)";
+
+        private com.restaurant.pos.accounting.domain.PaymentAllocation allocation(UUID receiptId, UUID invoiceId,
+                        UUID orderId, String amount, String notes) {
+                var allocation = com.restaurant.pos.accounting.domain.PaymentAllocation.builder()
+                                .paymentId(receiptId)
+                                .invoiceId(invoiceId)
+                                .orderId(orderId)
+                                .allocatedAmount(new BigDecimal(amount))
+                                .notes(notes)
+                                .build();
+                allocation.setIsactive("Y");
+                allocation.setClientId(clientId);
+                allocation.setOrgId(orgId);
+                return allocation;
+        }
+
+        /** Backs the allocation repository with a list and gives the revision an open invoice. */
+        private Invoice revisionInvoiceWithAllocations(UUID orderId, Payment receipt,
+                        List<com.restaurant.pos.accounting.domain.PaymentAllocation> store) {
+                // Any order other than the one being edited is its revision, whatever id it gets.
+                Invoice newInvoice = Invoice.builder().id(UUID.randomUUID()).build();
+                when(invoiceRepository.findByOrderId(org.mockito.ArgumentMatchers.argThat(id -> !orderId.equals(id))))
+                                .thenReturn(List.of(newInvoice));
+                when(paymentRepository.findById(receipt.getId())).thenReturn(Optional.of(receipt));
+                when(allocationRepository.findByInvoiceId(any())).thenAnswer(invocation -> store.stream()
+                                .filter(a -> invocation.getArgument(0).equals(a.getInvoiceId())).toList());
+                when(allocationRepository.findByOrderIdAndIsactive(any(), eq("Y"))).thenAnswer(invocation -> store.stream()
+                                .filter(a -> "Y".equals(a.getIsactive())
+                                                && invocation.getArgument(0).equals(a.getOrderId()))
+                                .toList());
+                when(allocationRepository.findByPaymentIdAndClientId(receipt.getId(), clientId)).thenReturn(store);
+                return newInvoice;
+        }
+
+        private Payment activeReceipt(UUID orderId) {
+                Payment receipt = Payment.builder().id(UUID.randomUUID()).orderId(orderId).referenceNo("REC-1").build();
+                receipt.setIsactive("Y");
+                receipt.setDocStatus("COMPLETED");
+                return receipt;
+        }
+
+        @Test
+        void editingOrder_reappliesUnusedCreditOfACarriedReceipt() {
+                UUID orderId = UUID.randomUUID();
+                UUID tableId = UUID.randomUUID();
+                UUID productId = UUID.randomUUID();
+                editableOrderWithTable(orderId, tableId, productId);
+                Invoice oldInvoice = Invoice.builder().id(UUID.randomUUID()).orderId(orderId).invoiceNo("INV-1").build();
+                when(invoiceRepository.findByOrderId(orderId)).thenReturn(List.of(oldInvoice));
+                Payment receipt = activeReceipt(null);
+                Invoice newInvoice = revisionInvoiceWithAllocations(orderId, receipt, List.of(
+                                allocation(receipt.getId(), oldInvoice.getId(), orderId, "5.00", "Credit payment allocation"),
+                                allocation(receipt.getId(), null, null, "7.00", UNUSED_CREDIT_NOTE)));
+
+                Order revised = orderService.updateOrder(orderId,
+                                revisionUpdates(tableId, productId, "KITCHEN", "PENDING"));
+
+                assertThat(newInvoice.getAmountDue())
+                                .isEqualByComparingTo(revised.getGrandTotal().subtract(new BigDecimal("12.00")));
+        }
+
+        @Test
+        void editingOrder_keepsReceiptThatIsEntirelyUnusedCredit() {
+                UUID orderId = UUID.randomUUID();
+                UUID tableId = UUID.randomUUID();
+                UUID productId = UUID.randomUUID();
+                editableOrderWithTable(orderId, tableId, productId);
+                Payment receipt = activeReceipt(orderId);
+                when(paymentRepository.findByOrderId(orderId)).thenReturn(List.of(receipt));
+                Invoice newInvoice = revisionInvoiceWithAllocations(orderId, receipt, List.of(
+                                allocation(receipt.getId(), null, null, "7.00", UNUSED_CREDIT_NOTE)));
+
+                Order revised = orderService.updateOrder(orderId,
+                                revisionUpdates(tableId, productId, "KITCHEN", "PENDING"));
+
+                assertThat(receipt.getDocStatus()).isEqualTo("COMPLETED");
+                assertThat(newInvoice.getAmountDue())
+                                .isEqualByComparingTo(revised.getGrandTotal().subtract(new BigDecimal("7.00")));
+        }
+
+        private Invoice openInvoiceOf(Order order) {
+                when(orderRepository.save(any(Order.class))).thenAnswer(invocation -> invocation.getArgument(0));
+                Invoice invoice = Invoice.builder().id(UUID.randomUUID()).orderId(order.getId()).invoiceNo("INV-1").build();
+                when(invoiceRepository.findByOrderId(order.getId())).thenReturn(List.of(invoice));
+                return invoice;
+        }
+
+        private void allocationsOf(Payment receipt, Invoice invoice,
+                        com.restaurant.pos.accounting.domain.PaymentAllocation allocation) {
+                when(paymentRepository.findById(receipt.getId())).thenReturn(Optional.of(receipt));
+                when(allocationRepository.findByInvoiceId(invoice.getId())).thenReturn(List.of(allocation));
+                when(allocationRepository.findByPaymentIdAndClientId(receipt.getId(), clientId))
+                                .thenReturn(List.of(allocation));
+        }
+
+        @Test
+        void cancellingOrder_keepsItsCreditReceiptAsCustomerCredit() {
+                Order order = stubOrder("COMPLETED");
+                Invoice invoice = openInvoiceOf(order);
+                Payment receipt = activeReceipt(order.getId());
+                receipt.setInvoiceId(invoice.getId());
+                when(paymentRepository.findByOrderId(order.getId())).thenReturn(List.of(receipt));
+                var allocation = allocation(receipt.getId(), invoice.getId(), order.getId(), "20.00",
+                                "Credit payment allocation");
+                allocation.setCreditCustomerId(UUID.randomUUID());
+                allocationsOf(receipt, invoice, allocation);
+
+                orderService.cancelOrder(order.getId(), null);
+
+                assertThat(receipt.getDocStatus()).isEqualTo("COMPLETED");
+                assertThat(receipt.getIsactive()).isEqualTo("Y");
+                assertThat(receipt.getInvoiceId()).isNull();
+                verify(accountingPostingService, never()).reversePayment(eq(receipt), any());
+                // On no bill, so it counts as the customer's credit.
+                assertThat(allocation.getInvoiceId()).isNull();
+                assertThat(allocation.getOrderId()).isNull();
+                assertThat(allocation.getIsactive()).isEqualTo("Y");
+        }
+
+        @Test
+        void cancellingOrder_releasesAReceiptRecordedFromTheCustomerAccount() {
+                Order order = stubOrder("COMPLETED");
+                Invoice invoice = openInvoiceOf(order);
+                Payment receipt = activeReceipt(null);
+                var allocation = allocation(receipt.getId(), invoice.getId(), order.getId(), "20.00",
+                                "Credit payment allocation");
+                allocation.setCreditCustomerId(UUID.randomUUID());
+                allocationsOf(receipt, invoice, allocation);
+
+                orderService.cancelOrder(order.getId(), null);
+
+                assertThat(allocation.getInvoiceId()).isNull();
+                assertThat(allocation.getIsactive()).isEqualTo("Y");
+        }
+
+        @Test
+        void cancellingOrder_stillVoidsMoneyTakenAtCheckout() {
+                Order order = stubOrder("COMPLETED");
+                Invoice invoice = openInvoiceOf(order);
+                Payment payment = activeReceipt(order.getId());
+                when(paymentRepository.findByOrderId(order.getId())).thenReturn(List.of(payment));
+                allocationsOf(payment, invoice, allocation(payment.getId(), invoice.getId(), order.getId(), "20.00",
+                                "Checkout payment allocation"));
+
+                orderService.cancelOrder(order.getId(), null);
+
+                assertThat(payment.getDocStatus()).isEqualTo("VOIDED");
+                verify(accountingPostingService).reversePayment(eq(payment), any());
         }
 
         private Order stubOrder(String status) {

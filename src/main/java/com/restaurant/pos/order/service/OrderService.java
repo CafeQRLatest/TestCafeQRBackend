@@ -2715,9 +2715,11 @@ public class OrderService {
         UUID oldTableId = oldOrder.getTableId();
         oldOrder.setOrderNo(
                 originalOrderNo + "_VOID_" + (oldOrder.getRevisionNumber() != null ? oldOrder.getRevisionNumber() : 0));
-        if (oldOrder.getSourceOperationId() != null) {
+        // Keep the original id for the revision: the unique index on it also covers VOID rows.
+        String originalSourceOperationId = oldOrder.getSourceOperationId();
+        if (originalSourceOperationId != null) {
             oldOrder.setSourceOperationId(
-                    oldOrder.getSourceOperationId() + "_VOID_"
+                    originalSourceOperationId + "_VOID_"
                             + (oldOrder.getRevisionNumber() != null ? oldOrder.getRevisionNumber() : 0));
         }
         oldOrder.setOrderStatus("VOID");
@@ -2736,8 +2738,9 @@ public class OrderService {
         // Receipts recorded on the Credit Settlements screen are the customer's money, not part of the sale.
         // Like an ERP reverse-and-reissue, the revision keeps them and re-applies them to the new invoice
         // instead of voiding them with the old order (which made a settled customer owe the bill again).
-        List<PaymentAllocation> carriedSettlements = activeSettlementAllocations(
-                invoiceRepository.findByOrderId(id).stream().map(Invoice::getId).toList());
+        List<PaymentAllocation> carriedSettlements = new ArrayList<>(activeSettlementAllocations(
+                invoiceRepository.findByOrderId(id).stream().map(Invoice::getId).toList()));
+        carriedSettlements.addAll(unusedRevisionCredit(oldOrder, carriedSettlements));
         Set<UUID> keptReceiptIds = carriedSettlements.stream()
                 .map(PaymentAllocation::getPaymentId)
                 .collect(java.util.stream.Collectors.toSet());
@@ -2791,6 +2794,11 @@ public class OrderService {
             accountingPostingService.reversePayment(payment, "Order revised");
             payment.setReferenceNo((payment.getReferenceNo() != null ? payment.getReferenceNo() : "PAYMENT")
                     + "_VOID_" + (oldOrder.getRevisionNumber() != null ? oldOrder.getRevisionNumber() : 0));
+            if (payment.getSourceOperationId() != null) {
+                // The regenerated payment reuses this id and the unique index also covers VOID rows.
+                payment.setSourceOperationId(payment.getSourceOperationId() + "_VOID_"
+                        + (oldOrder.getRevisionNumber() != null ? oldOrder.getRevisionNumber() : 0));
+            }
             payment.setDocStatus("VOID");
             payment.setIsactive("N");
             paymentRepository.saveAndFlush(payment);
@@ -2821,7 +2829,7 @@ public class OrderService {
 
         newOrder.setSourceDeviceId(oldOrder.getSourceDeviceId());
         newOrder.setSourceTerminalId(oldOrder.getSourceTerminalId());
-        newOrder.setSourceOperationId(oldOrder.getSourceOperationId());
+        newOrder.setSourceOperationId(originalSourceOperationId);
         newOrder.setSourceOfflineId(oldOrder.getSourceOfflineId());
         newOrder.setSourceLocalRef(oldOrder.getSourceLocalRef());
         newOrder.setOfflineCreatedAt(oldOrder.getOfflineCreatedAt());
@@ -3786,8 +3794,10 @@ public class OrderService {
 
         Order saved = orderRepository.save(order);
         if (isSaleOrder(saved)) {
+            // Read before the invoices are voided: receipts are the customer's money and outlive the sale.
+            Set<UUID> keptReceiptIds = releaseSettlementsAsCredit(saved);
             voidLinkedInvoices(saved, "Order cancelled");
-            voidLinkedPayments(saved, "Order cancelled");
+            voidLinkedPayments(saved, "Order cancelled", keptReceiptIds);
             accountingPostingService.reverseSaleCogs(saved, "Order cancelled");
             if (wasStockDeducted) {
                 restoreStockForSale(saved);
@@ -4086,8 +4096,13 @@ public class OrderService {
             for (OrderSettleRequest.PaymentSplitRequest split : paymentSplits) {
                 BigDecimal splitAmount = moneyValue(split.getAmount());
                 totalSplit = totalSplit.add(splitAmount);
+                // The operation id is unique per client: the first split keeps it, the others are numbered.
+                String operationId = order.getSourceOperationId();
+                if (operationId != null && !savedPayments.isEmpty()) {
+                    operationId = operationId + "_SPLIT_" + savedPayments.size();
+                }
                 savedPayments.add(createSinglePayment(order, invoice, split.getPaymentMethod(), requestedPaymentNo,
-                        splitAmount, description, split.getReferenceNo(), roundOffAmount, paymentType));
+                        splitAmount, description, split.getReferenceNo(), roundOffAmount, paymentType, operationId));
             }
             if (moneyValue(totalSplit).compareTo(moneyValue(amountPaid)) != 0) {
                 throw new BusinessException("Payment split total must equal amount paid");
@@ -4097,7 +4112,7 @@ public class OrderService {
                     : ((onlineAmount != null && onlineAmount.compareTo(BigDecimal.ZERO) > 0) ? "ONLINE"
                             : normalizePaymentMethod(paymentMethod));
             savedPayments.add(createSinglePayment(order, invoice, method, requestedPaymentNo, amountPaid, description,
-                    null, roundOffAmount, paymentType));
+                    null, roundOffAmount, paymentType, order.getSourceOperationId()));
         }
 
         // Update Invoice status if it exists.
@@ -4125,7 +4140,7 @@ public class OrderService {
     }
 
     private Payment createSinglePayment(Order order, Invoice invoice, String method, String reqNo, BigDecimal amount,
-            String desc, String refNo, BigDecimal roundOff, PaymentType type) {
+            String desc, String refNo, BigDecimal roundOff, PaymentType type, String sourceOperationId) {
         String payNo = (refNo != null && !refNo.isBlank()) ? refNo
                 : resolveDocumentNumber(order,
                         (type == PaymentType.INBOUND ? DocumentType.INBOUND_PAYMENT : DocumentType.OUTBOUND_PAYMENT),
@@ -4136,7 +4151,7 @@ public class OrderService {
                 .terminalId(order.getTerminalId())
                 .sourceDeviceId(order.getSourceDeviceId())
                 .sourceTerminalId(order.getSourceTerminalId())
-                .sourceOperationId(order.getSourceOperationId())
+                .sourceOperationId(sourceOperationId)
                 .sourceOfflineId(order.getSourceOfflineId())
                 .sourceLocalRef(order.getSourceLocalRef())
                 .offlineCreatedAt(order.getOfflineCreatedAt())
@@ -4354,8 +4369,50 @@ public class OrderService {
         });
     }
 
-    private void voidLinkedPayments(Order order, String reason) {
+    /**
+     * Takes Credit Settlements receipts off a cancelled order's bill, leaving them as unused credit of
+     * the customer. Returns the receipts that must not be voided with the order. Money taken at checkout
+     * is part of the sale and is not among them.
+     */
+    private Set<UUID> releaseSettlementsAsCredit(Order order) {
+        Set<UUID> keptReceiptIds = new java.util.HashSet<>();
+        List<PaymentAllocation> onBill = activeSettlementAllocations(
+                invoiceRepository.findByOrderId(order.getId()).stream().map(Invoice::getId).toList());
+        for (PaymentAllocation allocation : onBill) {
+            // Without a credit customer there is no account to hold the money.
+            if (allocation.getCreditCustomerId() == null) {
+                continue;
+            }
+            keptReceiptIds.add(allocation.getPaymentId());
+            allocation.setInvoiceId(null);
+            allocation.setOrderId(null);
+            allocation.setNotes(CANCELLED_ORDER_CREDIT_NOTE);
+            paymentAllocationRepository.save(allocation);
+        }
+        // A receipt linked to this order may by now sit only on other bills or as unused credit.
         paymentRepository.findByOrderId(order.getId()).forEach(payment -> {
+            if (paymentAllocationRepository.findByPaymentIdAndClientId(payment.getId(), order.getClientId())
+                    .stream()
+                    .anyMatch(a -> a.getCreditCustomerId() != null && isActiveSettlementAllocation(a))) {
+                keptReceiptIds.add(payment.getId());
+            }
+        });
+        for (UUID receiptId : keptReceiptIds) {
+            paymentRepository.findById(receiptId).ifPresent(receipt -> {
+                if (Objects.equals(receipt.getOrderId(), order.getId())) {
+                    receipt.setInvoiceId(null);
+                    paymentRepository.save(receipt);
+                }
+            });
+        }
+        return keptReceiptIds;
+    }
+
+    private void voidLinkedPayments(Order order, String reason, Set<UUID> keptReceiptIds) {
+        paymentRepository.findByOrderId(order.getId()).forEach(payment -> {
+            if (keptReceiptIds.contains(payment.getId())) {
+                return;
+            }
             if (isActivePayment(payment)) {
                 accountingPostingService.reversePayment(payment, reason);
             }
@@ -4493,6 +4550,7 @@ public class OrderService {
     /** Note on allocations created by a checkout/settle payment (createSinglePayment); everything else is a receipt. */
     private static final String CHECKOUT_ALLOCATION_NOTE = "Checkout payment allocation";
     private static final String REVISED_OVERPAYMENT_NOTE = "Unallocated credit overpayment (order revised)";
+    private static final String CANCELLED_ORDER_CREDIT_NOTE = "Unallocated credit (order cancelled)";
 
     /**
      * Active allocations of Credit Settlements receipts (not checkout payments) on the given invoices,
@@ -4511,6 +4569,23 @@ public class OrderService {
             }
         }
         return result;
+    }
+
+    /**
+     * Credit that an earlier edit freed by lowering this bill and that is still unused: it sits on no
+     * invoice, so it is found through the order's receipts and carried with them, to be applied again if
+     * the new total needs it. Credit since applied to the customer's other bills stays there.
+     */
+    private List<PaymentAllocation> unusedRevisionCredit(Order order, List<PaymentAllocation> onBill) {
+        Set<UUID> receiptIds = new java.util.LinkedHashSet<>();
+        onBill.forEach(allocation -> receiptIds.add(allocation.getPaymentId()));
+        paymentRepository.findByOrderId(order.getId()).forEach(payment -> receiptIds.add(payment.getId()));
+        return receiptIds.stream()
+                .flatMap(receiptId -> paymentAllocationRepository
+                        .findByPaymentIdAndClientId(receiptId, order.getClientId()).stream())
+                .filter(a -> a.getInvoiceId() == null && REVISED_OVERPAYMENT_NOTE.equals(a.getNotes()))
+                .filter(this::isActiveSettlementAllocation)
+                .toList();
     }
 
     private boolean isActiveSettlementAllocation(PaymentAllocation allocation) {
