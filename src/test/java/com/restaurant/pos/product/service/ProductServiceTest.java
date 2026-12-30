@@ -515,4 +515,16 @@ class ProductServiceTest {
         product.setOrgId(ownerBranchId);
         return product;
     }
+
+    @Test
+    void anItemThatHasItsOwnRecipeCannotBeAddedAsAnIngredient() {
+        Fixture f = recipeFixture();
+        f.ingredient.setRecipeLines(new java.util.ArrayList<>(java.util.List.of(ProductRecipe.builder()
+                .ingredient(Product.builder().name("Raw").price(BigDecimal.ZERO).build())
+                .quantity(BigDecimal.ONE).product(f.ingredient).build())));
+
+        assertThatThrownBy(() -> productService.updateProduct(f.existing.getId(), f.requestWithRecipe()))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("has its own ingredients");
+    }
 }

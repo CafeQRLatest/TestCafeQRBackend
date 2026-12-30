@@ -40,6 +40,7 @@ import java.util.UUID;
 public class CustomerAuthController {
 
     private final OtpService otpService;
+    private final com.restaurant.pos.auth.service.CustomerAccessService customerAccessService;
     private final com.restaurant.pos.auth.service.WhatsAppAuthService whatsAppAuthService;
     private final com.restaurant.pos.purchasing.repository.CustomerRepository customerRepository;
     private final com.restaurant.pos.client.repository.ClientRepository clientRepository;
@@ -151,6 +152,11 @@ public class CustomerAuthController {
             payload.put("name", customer.getName());
             payload.put("phone", customer.getPhone() != null ? customer.getPhone() : "");
             payload.put("address", customer.getAddress() != null ? customer.getAddress() : "");
+        }
+
+        // Only an email that was itself verified may open that email's data
+        if (clientId != null && normalizedEmail != null && !normalizedEmail.isBlank()) {
+            payload.put("customerToken", customerAccessService.issue(clientId, normalizedEmail));
         }
 
         return ResponseEntity.ok(ApiResponse.success(payload));

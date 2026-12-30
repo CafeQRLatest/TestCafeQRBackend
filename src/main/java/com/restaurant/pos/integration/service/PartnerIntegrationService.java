@@ -47,7 +47,7 @@ public class PartnerIntegrationService {
     private final SystemConfigurationService systemConfigurationService;
     private final com.restaurant.pos.order.service.OrderService orderService;
 
-    @Value("${cafeqr.integrations.default-webhook-secret:${CAFEQR_WEBHOOK_SECRET:cafeqr_partner_secret_2026}}")
+    @Value("${cafeqr.integrations.default-webhook-secret:}}")
     private String defaultWebhookSecret;
 
     /**
@@ -63,6 +63,9 @@ public class PartnerIntegrationService {
         }
 
         String secret = resolveStoreWebhookSecret(storeId);
+        if (secret == null || secret.isBlank()) {
+            throw new BusinessException("Partner integration is not configured on this server.");
+        }
         String expectedSignature = hmacSha256Hex(rawBody, secret);
 
         if (!MessageDigest.isEqual(expectedSignature.getBytes(StandardCharsets.UTF_8), signature.getBytes(StandardCharsets.UTF_8))) {
@@ -199,6 +202,11 @@ public class PartnerIntegrationService {
 
         Order order = orderRepository.findByOrgIdAndReference(store.getId(), request.getPartnerOrderId())
                 .orElseThrow(() -> new ResourceNotFoundException("Order not found with partner ID: " + request.getPartnerOrderId()));
+
+        // A settled sale has an invoice, payment and cost in the books that only the POS can reverse.
+        if ("COMPLETED".equalsIgnoreCase(order.getOrderStatus()) || "PAID".equalsIgnoreCase(order.getPaymentStatus())) {
+            throw new BusinessException("This order is already settled. Cancel or refund it in the POS.");
+        }
 
         order.setOrderStatus("CANCELLED");
         order.setRemarks((order.getRemarks() != null ? order.getRemarks() + " | " : "") + "Cancelled by partner: " + request.getCancelReason());

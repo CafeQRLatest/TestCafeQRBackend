@@ -459,9 +459,9 @@ public class DeliveryQueryService {
                 .stream()
                 .filter(o -> "DELIVERY_WEB".equalsIgnoreCase(o.getOrderSource()) || "DELIVERY".equalsIgnoreCase(o.getFulfillmentType()))
                 .filter(o -> {
-                    if (cleanEmail.isBlank()) return true;
+                    if (cleanEmail.isBlank()) return false;
                     String desc = o.getDescription() != null ? o.getDescription().toLowerCase() : "";
-                    return desc.contains(cleanEmail);
+                    return java.util.Arrays.asList(desc.split(" \\| ")).contains("email: " + cleanEmail);
                 })
                 .sorted(Comparator.comparing(Order::getOrderDate, Comparator.nullsLast(Comparator.reverseOrder())))
                 .collect(Collectors.toList());

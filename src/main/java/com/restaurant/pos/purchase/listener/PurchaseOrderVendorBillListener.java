@@ -1,5 +1,6 @@
 package com.restaurant.pos.purchase.listener;
 
+import com.restaurant.pos.accounting.service.AccountingPostingService;
 import com.restaurant.pos.common.exception.BusinessException;
 import com.restaurant.pos.invoice.domain.Invoice;
 import com.restaurant.pos.invoice.domain.InvoiceLine;
@@ -38,6 +39,7 @@ public class PurchaseOrderVendorBillListener {
     private final PaymentRepository paymentRepository;
     private final com.restaurant.pos.order.repository.PaymentSplitRepository paymentSplitRepository;
     private final DocumentSequenceService documentSequenceService;
+    private final AccountingPostingService accountingPostingService;
 
     @EventListener
     @Transactional
@@ -115,6 +117,8 @@ public class PurchaseOrderVendorBillListener {
 
             Invoice savedBill = invoiceRepository.save(vendorBill);
             log.info("EventListener: Generated/Updated Vendor Bill | billNo={} | orderId={}", billNo, purchaseOrder.getId());
+            // Replace rather than post: an edited purchase reuses its bill, and the journal must follow.
+            accountingPostingService.replaceInvoiceJournal(purchaseOrder, savedBill, "Purchase updated");
 
             // If the purchase order is paid (not credit), record/update the OUTBOUND Payment transaction(s)
             if (isPaid && !isCredit && grandTotal.compareTo(BigDecimal.ZERO) > 0) {
@@ -123,6 +127,7 @@ public class PurchaseOrderVendorBillListener {
                 // If paymentMethod is CREDIT or status changed to UNPAID, void any prior outbound payment
                 var existingPayments = paymentRepository.findByOrderId(purchaseOrder.getId());
                 for (Payment p : existingPayments) {
+                    accountingPostingService.reversePayment(p, "Purchase changed to unpaid");
                     p.setDocStatus("VOID");
                     p.setIsactive("N");
                     paymentRepository.save(p);
@@ -197,12 +202,15 @@ public class PurchaseOrderVendorBillListener {
             payment.setIsactive("Y");
 
             Payment saved = paymentRepository.save(payment);
+            accountingPostingService.reversePayment(saved, "Purchase payment updated");
+            accountingPostingService.postPayment(purchaseOrder, saved);
             log.info("EventListener: Recorded/Updated OUTBOUND Payment | paymentNo={} | method={} | amount={}",
                     saved.getReferenceNo(), saved.getPaymentMethod(), saved.getAmountPaid());
         }
 
         for (int i = methods.size(); i < existing.size(); i++) {
             Payment extra = existing.get(i);
+            accountingPostingService.reversePayment(extra, "Purchase payment removed");
             extra.setDocStatus("VOID");
             extra.setIsactive("N");
             paymentRepository.save(extra);

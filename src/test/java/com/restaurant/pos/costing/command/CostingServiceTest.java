@@ -250,7 +250,7 @@ class CostingServiceTest {
     @Test
     void zeroCostFallsBackToLastPurchaseReceiptInLedger() {
         // Purchase received before costing existed: in the ledger, but the cost record started at 0.
-        when(stockLedgerRepository.findTop20ByOrgIdAndProductIdAndTransactionTypeInOrderByTransactionDateDesc(
+        when(stockLedgerRepository.findByOrgIdAndProductIdAndTransactionTypeInOrderByTransactionDateDesc(
                 eq(orgId), eq(productId), anyCollection()))
                 .thenReturn(List.of(StockLedger.builder().productId(productId).transactionType("PURCHASE")
                         .quantityChange(new BigDecimal("10")).unitCost(new BigDecimal("115")).build()));
@@ -316,7 +316,7 @@ class CostingServiceTest {
     }
 
     private void ledgerBacksPurchaseHistory() {
-        when(stockLedgerRepository.findTop20ByOrgIdAndProductIdAndTransactionTypeInOrderByTransactionDateDesc(
+        when(stockLedgerRepository.findByOrgIdAndProductIdAndTransactionTypeInOrderByTransactionDateDesc(
                 eq(orgId), eq(productId), anyCollection()))
                 .thenAnswer(i -> {
                     Collection<String> types = i.getArgument(2);

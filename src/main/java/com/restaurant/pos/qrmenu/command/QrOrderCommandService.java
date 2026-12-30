@@ -88,6 +88,7 @@ public class QrOrderCommandService {
     private final PaymentRepository paymentRepository;
     private final AccountingPostingService accountingPostingService;
     private final StockSnapshotRepository stockSnapshotRepository;
+    private final com.restaurant.pos.payment.service.RazorpayService razorpayService;
 
     /**
      * Processes QR order placement.
@@ -124,10 +125,11 @@ public class QrOrderCommandService {
         UUID defaultCurrencyId = resolveDefaultCurrencyId(clientId, orgId);
         int dp = currencyScale.decimalPlaces(clientId, orgId);
 
-        String paymentStatus = String.valueOf(payload.getOrDefault("paymentStatus", "PENDING")).toUpperCase();
+        // The browser's "paymentStatus" is ignored: only a verified gateway payment marks an order paid
         String paymentMethod = String.valueOf(payload.getOrDefault("paymentMethod", "CASH")).toUpperCase();
         String razorpayPaymentId = (String) payload.getOrDefault("razorpayPaymentId", null);
         String razorpayOrderId = (String) payload.getOrDefault("razorpayOrderId", null);
+        String razorpaySignature = (String) payload.getOrDefault("razorpaySignature", null);
 
         if (items == null || items.isEmpty()) {
             throw new BusinessException("No items in order");
@@ -228,9 +230,10 @@ public class QrOrderCommandService {
                 throw new BusinessException("Invalid menu item in order");
             }
             Product product = productOpt.get();
-            BigDecimal price = cartItem.get("price") != null ? new BigDecimal(cartItem.get("price").toString()) : product.getPrice();
-            String lineName = (String) cartItem.get("name");
-            String productName = (lineName != null && !lineName.isBlank()) ? lineName : (product.getName() != null ? product.getName() : "Item");
+            com.restaurant.pos.product.service.PublicPricing.requirePositiveQuantity(qty);
+            var priced = com.restaurant.pos.product.service.PublicPricing.price(product, cartItem.get("variantId"));
+            BigDecimal price = priced.unitPrice() != null ? priced.unitPrice() : BigDecimal.ZERO;
+            String productName = priced.name() != null ? priced.name() : "Item";
             String categoryName = product.getCategory() != null
                     ? product.getCategory().getName()
                     : (String) cartItem.getOrDefault("category", null);
@@ -367,6 +370,16 @@ public class QrOrderCommandService {
         String customerAuditUser = resolvedCustomerName + " (customer)";
 
         Order saved;
+        boolean paid = isVerifiedPayment(clientId, razorpayOrderId, razorpayPaymentId, razorpaySignature, addedTotal);
+        String unconfirmedPayment = paid || razorpayPaymentId == null || razorpayPaymentId.isBlank()
+                ? null : "UNCONFIRMED RAZORPAY:" + razorpayPaymentId;
+        String paymentStatus = paid ? "PAID" : "PENDING";
+        if (!paid) {
+            paymentMethod = "CASH";
+            razorpayPaymentId = null;
+            razorpayOrderId = null;
+        }
+
         if (isAppended && targetOrder != null) {
             if (targetOrder.getLines() == null || targetOrder.getLines().isEmpty()) {
                 targetOrder = orderRepository.findByIdWithLines(targetOrder.getId()).orElse(targetOrder);
@@ -380,6 +393,9 @@ public class QrOrderCommandService {
 
             BigDecimal currentTotal = targetOrder.getGrandTotal() != null ? targetOrder.getGrandTotal() : BigDecimal.ZERO;
             BigDecimal newGrandTotal = currentTotal.add(addedTotal);
+            // A tab stays paid only if everything on it, old and new, has been paid
+            boolean tabPaid = paid && ("PAID".equalsIgnoreCase(targetOrder.getPaymentStatus())
+                    || currentTotal.signum() == 0);
             targetOrder.setGrossAmount((targetOrder.getGrossAmount() != null ? targetOrder.getGrossAmount() : BigDecimal.ZERO).add(addedGross));
             targetOrder.setTotalTaxAmount((targetOrder.getTotalTaxAmount() != null ? targetOrder.getTotalTaxAmount() : BigDecimal.ZERO).add(addedTax));
             targetOrder.setTotalAmount(newGrandTotal);
@@ -410,8 +426,13 @@ public class QrOrderCommandService {
                 targetOrder.setCustomerPhone(customerPhone);
             }
 
-            if ("PAID".equalsIgnoreCase(paymentStatus) || (razorpayPaymentId != null && !razorpayPaymentId.isBlank())) {
-                targetOrder.setPaymentStatus("PAID");
+            targetOrder.setPaymentStatus(tabPaid ? "PAID" : "PENDING");
+            if (unconfirmedPayment != null) {
+                String existingRef = targetOrder.getReference();
+                targetOrder.setReference((existingRef == null || existingRef.isBlank())
+                        ? unconfirmedPayment : existingRef + " | " + unconfirmedPayment);
+            }
+            if (paid) {
                 String ref = buildPaymentReference(paymentMethod, razorpayPaymentId, razorpayOrderId);
                 if (ref != null && !ref.isBlank()) {
                     String existingRef = targetOrder.getReference();
@@ -444,14 +465,15 @@ public class QrOrderCommandService {
                     .orderNo(orderNo)
                     .orderType(OrderType.SALE)
                     .orderStatus("KITCHEN")
-                    .paymentStatus(("PAID".equalsIgnoreCase(paymentStatus) || (razorpayPaymentId != null && !razorpayPaymentId.isBlank())) ? "PAID" : "PENDING")
+                    .paymentStatus(paymentStatus)
                     .orderSource("QR_MENU")
                     .fulfillmentType("DINE_IN")
                     .tableNumber(tableNumber)
                     .currencyId(defaultCurrencyId)
                     .description(customerNote.isBlank() ? null : customerNote)
                     .remarks(customerNote.isBlank() ? null : customerNote)
-                    .reference(buildPaymentReference(paymentMethod, razorpayPaymentId, razorpayOrderId))
+                    .reference(unconfirmedPayment != null ? unconfirmedPayment
+                            : buildPaymentReference(paymentMethod, razorpayPaymentId, razorpayOrderId))
                     .orderDate(branchNow.atZone(branchZone).toInstant())
                     .isactive("Y")
                     .build();
@@ -610,6 +632,22 @@ public class QrOrderCommandService {
         }
     }
 
+    /** A genuine, unused gateway payment that covers what is being ordered now. */
+    private boolean isVerifiedPayment(UUID clientId, String orderId, String paymentId, String signature,
+            BigDecimal amount) {
+        if (orderId == null || paymentId == null || paymentId.isBlank() || signature == null) {
+            return false;
+        }
+        if (!razorpayService.verifyPaymentSignature(orderId, paymentId, signature)) {
+            throw new BusinessException("Payment signature verification failed.");
+        }
+        if (orderRepository.existsByClientIdAndReferenceContaining(clientId, paymentId)) {
+            throw new BusinessException("This payment has already been used for another order.");
+        }
+        long charged = razorpayService.fetchOrder(orderId).path("amount").asLong();
+        return charged >= amount.movePointRight(2).setScale(0, RoundingMode.HALF_UP).longValueExact();
+    }
+
     private String buildPaymentReference(String paymentMethod, String razorpayPaymentId, String razorpayOrderId) {
         String method = (paymentMethod == null || paymentMethod.isBlank()) ? "CASH" : paymentMethod.toUpperCase();
         if ("RAZORPAY".equals(method)) {
@@ -681,9 +719,8 @@ public class QrOrderCommandService {
             String paymentStatus,
             String razorpayPaymentId) {
 
-        boolean isPaid = "PAID".equalsIgnoreCase(paymentStatus)
-                || "PAID".equalsIgnoreCase(saved.getPaymentStatus())
-                || (razorpayPaymentId != null && !razorpayPaymentId.isBlank());
+        // The order's own status already reflects what has been verified
+        boolean isPaid = "PAID".equalsIgnoreCase(saved.getPaymentStatus());
 
         List<Invoice> existingInvoices = invoiceRepository.findByOrderId(saved.getId());
 
@@ -726,6 +763,11 @@ public class QrOrderCommandService {
                     }
                 }
 
+                // Worked out before the total is overwritten below
+                BigDecimal previousPaid = existingInv.getAmountDue() != null && existingInv.getTotalAmount() != null
+                        ? existingInv.getTotalAmount().subtract(existingInv.getAmountDue()).max(BigDecimal.ZERO)
+                        : BigDecimal.ZERO;
+
                 existingInv.setTotalAmount(saved.getGrandTotal());
                 existingInv.setGrossAmount(saved.getGrossAmount());
                 existingInv.setTotalTaxAmount(saved.getTotalTaxAmount());
@@ -737,11 +779,7 @@ public class QrOrderCommandService {
                     existingInv.setIsPaid(true);
                     existingInv.setAmountDue(BigDecimal.ZERO);
                 } else {
-                    BigDecimal due = saved.getGrandTotal();
-                    if (existingInv.getAmountDue() != null && existingInv.getTotalAmount() != null) {
-                        BigDecimal previousPaid = existingInv.getTotalAmount().subtract(existingInv.getAmountDue()).max(BigDecimal.ZERO);
-                        due = saved.getGrandTotal().subtract(previousPaid).max(BigDecimal.ZERO);
-                    }
+                    BigDecimal due = saved.getGrandTotal().subtract(previousPaid).max(BigDecimal.ZERO);
                     existingInv.setAmountDue(due);
                     if (due.compareTo(BigDecimal.ZERO) == 0) {
                         existingInv.setStatus("PAID");

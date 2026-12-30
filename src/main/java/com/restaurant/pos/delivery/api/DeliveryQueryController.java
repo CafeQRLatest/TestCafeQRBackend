@@ -1,5 +1,6 @@
 package com.restaurant.pos.delivery.api;
 
+import com.restaurant.pos.auth.service.CustomerAccessService;
 import com.restaurant.pos.common.dto.ApiResponse;
 import com.restaurant.pos.delivery.query.DeliveryQueryService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -26,13 +27,16 @@ import java.util.UUID;
 public class DeliveryQueryController {
 
     private final DeliveryQueryService queryService;
+    private final CustomerAccessService customerAccess;
 
     @GetMapping("/customer/profile")
     @Operation(summary = "Get Customer Profile", description = "Returns customer profile from ERP.")
     public ResponseEntity<ApiResponse<Map<String, Object>>> getCustomerProfile(
             @RequestParam UUID clientId,
-            @RequestParam String email) {
-        log.info("Fetching ERP customer profile for email={} clientId={}", email, clientId);
+            @RequestParam String email,
+            @RequestHeader(value = CustomerAccessService.HEADER, required = false) String customerToken) {
+        customerAccess.require(customerToken, clientId, email);
+        log.info("Fetching ERP customer profile for clientId={}", clientId);
         Map<String, Object> profile = queryService.getCustomerProfile(clientId, email);
         return ResponseEntity.ok(ApiResponse.success(profile));
     }
@@ -72,6 +76,8 @@ public class DeliveryQueryController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> getOrder(
             @PathVariable String orderId,
             @RequestParam UUID clientId) {
+        // Tracking links carry the random order id; order numbers are guessable
+        UUID.fromString(orderId);
         log.info("Tracking delivery orderId={} clientId={}", orderId, clientId);
         Map<String, Object> orderMap = queryService.getOrder(orderId, clientId);
         return ResponseEntity.ok(ApiResponse.success(orderMap));
@@ -81,8 +87,10 @@ public class DeliveryQueryController {
     @Operation(summary = "List Customer Orders", description = "Lists orders for a customer by email and clientId.")
     public ResponseEntity<ApiResponse<List<Map<String, Object>>>> listOrders(
             @RequestParam UUID clientId,
-            @RequestParam String email) {
-        log.info("Listing customer orders for email={} clientId={}", email, clientId);
+            @RequestParam String email,
+            @RequestHeader(value = CustomerAccessService.HEADER, required = false) String customerToken) {
+        customerAccess.require(customerToken, clientId, email);
+        log.info("Listing customer orders for clientId={}", clientId);
         List<Map<String, Object>> orders = queryService.listOrders(clientId, email);
         return ResponseEntity.ok(ApiResponse.success(orders));
     }

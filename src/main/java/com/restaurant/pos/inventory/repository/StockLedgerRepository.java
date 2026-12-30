@@ -32,7 +32,7 @@ public interface StockLedgerRepository extends JpaRepository<StockLedger, UUID> 
     List<StockLedger> findByClientIdAndOrgIdAndReferenceId(UUID clientId, UUID orgId, UUID referenceId);
 
     /** Latest movements of the given types for a product in an org (last purchase price lookup). */
-    List<StockLedger> findTop20ByOrgIdAndProductIdAndTransactionTypeInOrderByTransactionDateDesc(
+    List<StockLedger> findByOrgIdAndProductIdAndTransactionTypeInOrderByTransactionDateDesc(
             UUID orgId, UUID productId, java.util.Collection<String> transactionTypes);
 
     /** Movements of one product in an org within a period, oldest first (product cost report). */

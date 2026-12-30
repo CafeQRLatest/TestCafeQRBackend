@@ -443,5 +443,7 @@ public interface OrderRepository extends JpaRepository<Order, UUID>, JpaSpecific
             """)
     long countExcludedNonSettledOrders(@Param("includeTest") boolean includeTest);
 
+
+    boolean existsByClientIdAndReferenceContaining(UUID clientId, String reference);
 }
 

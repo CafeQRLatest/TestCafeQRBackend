@@ -1346,6 +1346,14 @@ public class ProductService {
                     productRepository.save(ingredientProduct);
                 }
 
+                // Recipes are applied one level deep, so an ingredient's own ingredients would never be costed.
+                if (recipe.isActive() && !previouslyActiveKeys.contains(compositeKey)
+                        && ingredientProduct.getRecipeLines() != null
+                        && ingredientProduct.getRecipeLines().stream().anyMatch(ProductRecipe::isActive)) {
+                    throw new BusinessException("'" + ingredientProduct.getName()
+                            + "' has its own ingredients, so it cannot be used as an ingredient.");
+                }
+
                 ProductRecipe existingLine = existingByCompositeKey.get(compositeKey);
                 if (existingLine != null) {
                     // Update in-place on managed persistent entity

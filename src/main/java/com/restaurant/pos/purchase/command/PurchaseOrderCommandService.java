@@ -53,6 +53,7 @@ public class PurchaseOrderCommandService {
     private final com.restaurant.pos.order.repository.PaymentRepository paymentRepository;
     private final PlatformTransactionManager transactionManager;
     private final com.restaurant.pos.purchasing.repository.VendorRepository vendorRepository;
+    private final com.restaurant.pos.accounting.service.AccountingPostingService accountingPostingService;
 
     /**
      * An inactive vendor must not be used on a new purchase or swapped onto an existing one.
@@ -279,6 +280,7 @@ public class PurchaseOrderCommandService {
         List<com.restaurant.pos.invoice.domain.Invoice> invoices = invoiceRepository.findByOrderId(orderId);
         if (invoices != null && !invoices.isEmpty()) {
             for (com.restaurant.pos.invoice.domain.Invoice inv : invoices) {
+                accountingPostingService.reverseInvoice(inv, "Purchase revised");
                 inv.setInvoiceNo(inv.getInvoiceNo() + "_VOID_" + currentRev);
                 inv.setStatus(OrderStatus.VOID.name());
                 inv.setDocStatus(OrderStatus.VOID.name());
@@ -289,6 +291,7 @@ public class PurchaseOrderCommandService {
         List<com.restaurant.pos.order.domain.Payment> payments = paymentRepository.findByOrderId(orderId);
         if (payments != null && !payments.isEmpty()) {
             for (com.restaurant.pos.order.domain.Payment pay : payments) {
+                accountingPostingService.reversePayment(pay, "Purchase revised");
                 pay.setReferenceNo((pay.getReferenceNo() != null ? pay.getReferenceNo() : "PAY") + "_VOID_" + currentRev);
                 pay.setDocStatus(OrderStatus.VOID.name());
                 pay.setIsactive("N");

@@ -1,6 +1,10 @@
 package com.restaurant.pos.auth.controller;
 
+import com.restaurant.pos.auth.domain.RoleEntity;
 import com.restaurant.pos.auth.domain.User;
+import com.restaurant.pos.auth.repository.RoleRepository;
+import com.restaurant.pos.client.repository.OrganizationRepository;
+import com.restaurant.pos.client.repository.TerminalRepository;
 import com.restaurant.pos.auth.repository.UserRepository;
 import com.restaurant.pos.common.dto.ApiResponse;
 import com.restaurant.pos.common.tenant.TenantContext;
@@ -27,18 +31,24 @@ public class UserController {
     private final UserRepository repository;
     private final PasswordEncoder passwordEncoder;
 
-    public UserController(UserRepository repository, PasswordEncoder passwordEncoder) {
+    private final RoleRepository roleRepository;
+    private final OrganizationRepository organizationRepository;
+    private final TerminalRepository terminalRepository;
+
+    public UserController(UserRepository repository, PasswordEncoder passwordEncoder,
+            RoleRepository roleRepository, OrganizationRepository organizationRepository,
+            TerminalRepository terminalRepository) {
         this.repository = repository;
         this.passwordEncoder = passwordEncoder;
+        this.roleRepository = roleRepository;
+        this.organizationRepository = organizationRepository;
+        this.terminalRepository = terminalRepository;
     }
 
     @GetMapping
     @PreAuthorize("hasAnyRole('ADMIN', 'SUPER_ADMIN')")
     public ResponseEntity<ApiResponse<List<User>>> getUsers() {
-        // Include users with null clientId to handle "orphans" or global users from before migration
-        List<User> users = repository.findAll().stream()
-                .filter(u -> u.getClientId() == null || u.getClientId().equals(TenantContext.getCurrentTenant()))
-                .collect(Collectors.toList());
+        List<User> users = repository.findAllByClientId(requireTenant());
         return ResponseEntity.ok(ApiResponse.success(users));
     }
 
@@ -46,13 +56,16 @@ public class UserController {
     @PreAuthorize("hasAnyRole('ADMIN', 'SUPER_ADMIN')")
     public ResponseEntity<ApiResponse<User>> createUser(@RequestBody User user) {
         validateNewUser(user);
+        UUID tenant = requireTenant();
+        // Never trust identity or ownership from the request body
+        user.setId(null);
+        user.setClientId(tenant);
+        user.setRoleEntity(requireAssignableRole(user.getRoleEntity().getId(), tenant));
+        requireOwnBranchAndTerminal(user.getOrgId(), user.getTerminalId(), tenant);
         user.setFirstName(user.getFirstName().trim());
         user.setLastName(user.getLastName().trim());
         user.setEmail(normalizeEmail(user.getEmail()));
         user.setPassword(passwordEncoder.encode(user.getPassword().trim()));
-        if (user.getClientId() == null) {
-            user.setClientId(TenantContext.getCurrentTenant());
-        }
         user.setIsactive("Y");
         if (user.getIsEnabled() == null) {
             user.setIsEnabled(true);
@@ -63,7 +76,9 @@ public class UserController {
     @PutMapping("/{id}")
     @PreAuthorize("hasAnyRole('ADMIN', 'SUPER_ADMIN')")
     public ResponseEntity<ApiResponse<User>> updateUser(@PathVariable UUID id, @RequestBody User user) {
+        UUID tenant = requireTenant();
         User existingUser = repository.findById(java.util.Objects.requireNonNull(id))
+                .filter(u -> tenant.equals(u.getClientId()))
                 .orElseThrow(() -> new ResourceNotFoundException("User not found"));
 
         // Retain existing password unless an explicit new one was provided
@@ -91,11 +106,14 @@ public class UserController {
                     throw new DuplicateResourceException("A staff account with this email already exists.");
                 });
 
+        RoleEntity role = requireAssignableRole(user.getRoleEntity().getId(), tenant);
+        requireOwnBranchAndTerminal(user.getOrgId(), user.getTerminalId(), tenant);
+
         existingUser.setFirstName(user.getFirstName().trim());
         existingUser.setLastName(user.getLastName().trim());
         existingUser.setEmail(normalizedEmail);
         existingUser.setPhone(user.getPhone());
-        existingUser.setRoleEntity(user.getRoleEntity());
+        existingUser.setRoleEntity(role);
         // Allow orgId to be null/empty for Global Access
         if (user.getOrgId() != null && !user.getOrgId().toString().isEmpty()) {
             existingUser.setOrgId(user.getOrgId());
@@ -130,6 +148,30 @@ public class UserController {
         }
         if (repository.existsByEmail(normalizeEmail(user.getEmail()))) {
             throw new DuplicateResourceException("A staff account with this email already exists.");
+        }
+    }
+
+    private UUID requireTenant() {
+        UUID tenant = TenantContext.getCurrentTenant();
+        if (tenant == null) {
+            throw new BusinessException("No business is selected for this session.");
+        }
+        return tenant;
+    }
+
+    /** Shared roles (no clientId) and the caller's own roles may be assigned. */
+    private RoleEntity requireAssignableRole(UUID roleId, UUID tenant) {
+        return roleRepository.findById(roleId)
+                .filter(r -> r.getClientId() == null || tenant.equals(r.getClientId()))
+                .orElseThrow(() -> new ResourceNotFoundException("Role not found"));
+    }
+
+    private void requireOwnBranchAndTerminal(UUID orgId, UUID terminalId, UUID tenant) {
+        if (orgId != null && organizationRepository.findByIdAndClientId(orgId, tenant).isEmpty()) {
+            throw new ResourceNotFoundException("Branch not found");
+        }
+        if (terminalId != null && terminalRepository.findByIdAndClientId(terminalId, tenant).isEmpty()) {
+            throw new ResourceNotFoundException("Terminal not found");
         }
     }
 

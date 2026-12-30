@@ -1640,6 +1640,7 @@ class OrderServiceTest {
                 inOrder.verify(inventoryService).updateStock(warehouseId, productId, null, BigDecimal.valueOf(-2),
                                 "SALE_DEDUCTION", revised.getId(), BigDecimal.ZERO, orgId, clientId);
                 assertThat(original.getIsStockDeducted()).isFalse();
+                verify(accountingPostingService).reverseSaleCogs(original, "Order revised");
         }
 
         @Test

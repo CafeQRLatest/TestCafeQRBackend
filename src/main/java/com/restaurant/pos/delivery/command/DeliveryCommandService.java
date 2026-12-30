@@ -270,18 +270,10 @@ public class DeliveryCommandService {
                 }
 
                 Product p = productOpt.get();
-                BigDecimal faceUnit = p.getPrice();
-                String lineProductName = p.getName();
-                if (cartItem.get("variantName") != null && !String.valueOf(cartItem.get("variantName")).isBlank()) {
-                    lineProductName = p.getName() + " (" + String.valueOf(cartItem.get("variantName")).trim() + ")";
-                } else if (cartItem.get("variant_name") != null && !String.valueOf(cartItem.get("variant_name")).isBlank()) {
-                    lineProductName = p.getName() + " (" + String.valueOf(cartItem.get("variant_name")).trim() + ")";
-                }
-                if (cartItem.get("variantPrice") != null) {
-                    try { faceUnit = new BigDecimal(String.valueOf(cartItem.get("variantPrice"))); } catch (Exception ignored) {}
-                } else if (cartItem.get("price") != null) {
-                    try { faceUnit = new BigDecimal(String.valueOf(cartItem.get("price"))); } catch (Exception ignored) {}
-                }
+                com.restaurant.pos.product.service.PublicPricing.requirePositiveQuantity(qty);
+                var priced = com.restaurant.pos.product.service.PublicPricing.price(p, variantIdOf(cartItem));
+                BigDecimal faceUnit = priced.unitPrice();
+                String lineProductName = priced.name();
 
                 UUID variantUuid = null;
                 if (cartItem.get("variantId") != null) {
@@ -388,6 +380,18 @@ public class DeliveryCommandService {
             order.setTotalAmount(grandTotal);
             order.setGrandTotal(grandTotal);
 
+            if (isOnlinePayment) {
+                if (orderRepository.existsByClientIdAndReferenceContaining(effectiveClientId, razorpayPaymentId)) {
+                    throw new BusinessException("This payment has already been used for another order.");
+                }
+                long paid = razorpayService.fetchOrderAmountInPaise(
+                        razorpayOrderId, config.getRazorpayKeyId(), config.getRazorpayKeySecret());
+                if (paid < grandTotal.movePointRight(2).setScale(0, RoundingMode.HALF_UP).longValueExact()) {
+                    throw new BusinessException("The payment does not cover this order. Please contact the restaurant "
+                            + "with payment reference " + razorpayPaymentId + ".");
+                }
+            }
+
             Order saved = orderRepository.save(order);
             log.info("[DeliveryCommandService] Order placed: {} (orderNo={}) for client={} org={}",
                     saved.getId(), saved.getOrderNo(), clientId, orgUuid);
@@ -406,6 +410,8 @@ public class DeliveryCommandService {
                     }
                     orderService.generatePayment(saved, "ONLINE", null,
                             saved.getGrandTotal(), "Auto-settled: Delivery online payment (RAZORPAY:" + razorpayPaymentId + ")");
+                    // The order is already final, so no later status change would take the stock out.
+                    orderService.deductStockForSale(saved);
                     accountingPostingService.postSaleCogs(saved);
                     log.info("[DeliveryCommandService] Online-paid order auto-settled: {} invoice+payment created", saved.getId());
                 } catch (Exception ex) {
@@ -585,6 +591,10 @@ public class DeliveryCommandService {
      * (never taken from the client), so products hidden on DELIVERY are rejected even when a
      * request is hand-crafted. Package-private for tests.
      */
+    private static Object variantIdOf(Map<String, Object> cartItem) {
+        return cartItem.get("variantId") != null ? cartItem.get("variantId") : cartItem.get("variant_id");
+    }
+
     Optional<Product> findDeliverableProduct(UUID productId, UUID clientId, UUID orgId) {
         return productRepository.findWithCategoryById(productId)
                 .filter(p -> clientId.equals(p.getClientId()))
@@ -693,12 +703,8 @@ public class DeliveryCommandService {
             }
 
             Product p = productOpt.get();
-            BigDecimal faceUnit = p.getPrice();
-            if (cartItem.get("variantPrice") != null) {
-                try { faceUnit = new BigDecimal(String.valueOf(cartItem.get("variantPrice"))); } catch (Exception ignored) {}
-            } else if (cartItem.get("price") != null) {
-                try { faceUnit = new BigDecimal(String.valueOf(cartItem.get("price"))); } catch (Exception ignored) {}
-            }
+            com.restaurant.pos.product.service.PublicPricing.requirePositiveQuantity(qty);
+            BigDecimal faceUnit = com.restaurant.pos.product.service.PublicPricing.price(p, variantIdOf(cartItem)).unitPrice();
 
             BigDecimal quantity = BigDecimal.valueOf(qty);
             BigDecimal grossLineAmount = faceUnit.multiply(quantity);
