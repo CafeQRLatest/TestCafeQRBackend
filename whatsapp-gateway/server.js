@@ -75,6 +75,84 @@ class InMemoryCache {
 const messageStatusCache = new InMemoryCache(20000, 86400000); // 24h retention
 const sessionStatusCache = new Map();
 
+const UNPAIRED_SESSION_TTL_MS = parseInt(process.env.WAHA_UNPAIRED_TTL_MS || String(15 * 60 * 1000), 10);
+const REAPER_INTERVAL_MS = parseInt(process.env.WAHA_REAPER_INTERVAL_MS || String(5 * 60 * 1000), 10);
+const RECOVERY_COOLDOWN_MS = parseInt(process.env.WAHA_RECOVERY_COOLDOWN_MS || String(60 * 1000), 10);
+
+const pairingSessions = new Map();
+const lastRecoveryAt = new Map();
+const recoveryInFlight = new Set();
+
+function extractSessionPhone(sessionInfo) {
+  return sessionInfo?.me?.id ? sessionInfo.me.id.split('@')[0].split(':')[0] : null;
+}
+
+function mapLegacyStatus(wahaStatus) {
+  if (wahaStatus === 'WORKING') return 'CONNECTED';
+  if (wahaStatus === 'SCAN_QR_CODE') return 'SCAN_QR';
+  if (wahaStatus === 'STARTING') return 'CONNECTING';
+  return 'DISCONNECTED';
+}
+
+async function listAllSessions() {
+  try {
+    const res = await wahaClient.request('GET', '/api/sessions?all=true', {
+      skipBreaker: true,
+      maxRetries: 0
+    });
+    return Array.isArray(res.data) ? res.data : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+async function reapUnpairedSessions(now = Date.now(), ttlMs = UNPAIRED_SESSION_TTL_MS) {
+  const list = await listAllSessions();
+  if (!list) {
+    return { skipped: true, deleted: [] };
+  }
+
+  const seen = new Set();
+  const deleted = [];
+
+  for (const sess of list) {
+    if (!sess || !sess.name) continue;
+    seen.add(sess.name);
+
+    const hasLinkedPhone = Boolean(sess.me && sess.me.id);
+    if (sess.name === 'cafeqr_official' || sess.status === 'WORKING' || hasLinkedPhone) {
+      pairingSessions.delete(sess.name);
+      continue;
+    }
+
+    const firstSeen = pairingSessions.get(sess.name);
+    if (firstSeen === undefined) {
+      pairingSessions.set(sess.name, now);
+      continue;
+    }
+
+    if (now - firstSeen >= ttlMs) {
+      try {
+        await wahaClient.deleteSession(sess.name);
+        pairingSessions.delete(sess.name);
+        lastRecoveryAt.delete(sess.name);
+        deleted.push(sess.name);
+        logger.info({ session: sess.name, status: sess.status, ageMs: now - firstSeen }, '[WhatsApp Gateway Reaper] Deleted idle unpaired session');
+      } catch (err) {
+        logger.warn({ session: sess.name, err: err.message }, '[WhatsApp Gateway Reaper] Failed to delete idle session');
+      }
+    }
+  }
+
+  for (const name of pairingSessions.keys()) {
+    if (!seen.has(name)) {
+      pairingSessions.delete(name);
+    }
+  }
+
+  return { skipped: false, deleted };
+}
+
 // Monotonic Rank Mapping Table
 const STATUS_RANK_MAP = Object.freeze({
   ERROR: -1,
@@ -283,21 +361,8 @@ app.get('/api/status', async (req, res) => {
     } else if (wahaStatus === 'STARTING') {
       legacyStatus = 'CONNECTING';
       hasQr = true;
-    } else if (wahaStatus === 'STOPPED' || wahaStatus === 'NOT_FOUND') {
-      // Auto-start session immediately so pairing QR is generated with zero manual commands
-      wahaClient.startSession(targetSession).catch(err => {
-        logger.warn({ err: err.message, session: targetSession }, '[WhatsApp Gateway] Auto-start session on status check error');
-      });
-      legacyStatus = 'CONNECTING';
-      hasQr = true;
-    } else if (wahaStatus === 'FAILED') {
-      // Auto-recover failed session cleanly so pairing QR regenerates automatically
-      wahaClient.restartSession(targetSession, true).catch(err => {
-        logger.warn({ err: err.message, session: targetSession }, '[WhatsApp Gateway] Auto-recover failed session on status check error');
-      });
-      legacyStatus = 'CONNECTING';
-      hasQr = true;
     } else {
+      // Read-only status check: never auto-start stopped sessions or wipe failed auth on poll
       legacyStatus = 'DISCONNECTED';
       hasQr = false;
     }
@@ -336,6 +401,8 @@ app.get('/api/qr', async (req, res) => {
 
     // If session is already active and authenticated
     if (wahaStatus === 'WORKING') {
+      pairingSessions.delete(targetSession);
+      lastRecoveryAt.delete(targetSession);
       let user = null;
       try {
         const me = (sessionInfo.me && sessionInfo.me.id)
@@ -360,17 +427,30 @@ app.get('/api/qr', async (req, res) => {
       });
     }
 
-    // Auto-start/recover session if it is stopped, not found, or failed
+    // Track active pairing request so the TTL reaper keeps it alive while the user scans
+    pairingSessions.set(targetSession, Date.now());
+
+    // On-demand start or non-destructive recovery (never delete saved auth automatically)
     if (wahaStatus === 'STOPPED' || wahaStatus === 'NOT_FOUND') {
       logger.info(`[WhatsApp Gateway] Auto-starting session [${targetSession}]...`);
       await wahaClient.startSession(targetSession).catch(err => {
         logger.warn({ err: err.message, session: targetSession }, '[WhatsApp Gateway] startSession error');
       });
     } else if (wahaStatus === 'FAILED') {
-      logger.info(`[WhatsApp Gateway] Auto-recovering failed session [${targetSession}]...`);
-      await wahaClient.restartSession(targetSession, true).catch(err => {
-        logger.warn({ err: err.message, session: targetSession }, '[WhatsApp Gateway] restartSession error');
-      });
+      const now = Date.now();
+      const lastAttempt = lastRecoveryAt.get(targetSession) || 0;
+      if (!recoveryInFlight.has(targetSession) && (now - lastAttempt >= RECOVERY_COOLDOWN_MS)) {
+        recoveryInFlight.add(targetSession);
+        lastRecoveryAt.set(targetSession, now);
+        logger.info(`[WhatsApp Gateway] Non-destructive restart for failed session [${targetSession}]...`);
+        try {
+          await wahaClient.restartSession(targetSession, false);
+        } catch (err) {
+          logger.warn({ err: err.message, session: targetSession }, '[WhatsApp Gateway] restartSession error');
+        } finally {
+          recoveryInFlight.delete(targetSession);
+        }
+      }
     }
 
     // Retrieve QR image via WahaClient
@@ -450,14 +530,30 @@ app.post('/api/send-bill', async (req, res) => {
   let activeSession = null;
   let lastSessionStatus = 'DISCONNECTED';
 
-  for (const sess of candidateSessions) {
-    const info = await wahaClient.getSession(sess).catch(() => null);
-    if (info && info.status === 'WORKING') {
-      activeSession = sess;
-      break;
+  // Fetch session list once when supported to avoid 404 probes on missing fallback sessions
+  const allSessions = await listAllSessions();
+  if (allSessions) {
+    const sessionMap = new Map(allSessions.filter(s => s && s.name).map(s => [s.name, s]));
+    for (const sess of candidateSessions) {
+      const info = sessionMap.get(sess);
+      if (info && info.status === 'WORKING') {
+        activeSession = sess;
+        break;
+      }
+      if (info && info.status) {
+        lastSessionStatus = info.status;
+      }
     }
-    if (info && info.status) {
-      lastSessionStatus = info.status;
+  } else {
+    for (const sess of candidateSessions) {
+      const info = await wahaClient.getSession(sess).catch(() => null);
+      if (info && info.status === 'WORKING') {
+        activeSession = sess;
+        break;
+      }
+      if (info && info.status) {
+        lastSessionStatus = info.status;
+      }
     }
   }
 
@@ -703,14 +799,27 @@ app.post('/api/disconnect', async (req, res) => {
 
   try {
     logger.info({ session: targetSession }, '[WhatsApp Gateway] Disconnecting/logging out session');
-    await wahaClient.stopSession(targetSession, true);
+    pairingSessions.delete(targetSession);
+    lastRecoveryAt.delete(targetSession);
 
-    // Auto-restart session clean in 1s so it is ready for a new QR scan
-    setTimeout(() => {
-      wahaClient.startSession(targetSession).catch(err => {
-        logger.warn({ err: err.message }, '[WhatsApp Gateway] Post-disconnect auto-restart notice');
+    try {
+      await wahaClient.stopSession(targetSession, true);
+    } catch (logoutErr) {
+      const isExpected = [400, 404, 422].includes(Number(logoutErr.status));
+      if (!isExpected && !(process.env.WAHA_MULTI_SESSION === 'true' && targetSession !== 'cafeqr_official')) {
+        throw logoutErr;
+      }
+      logger.warn({ session: targetSession, err: logoutErr.message }, '[WhatsApp Gateway] Logout warning during disconnect');
+    }
+
+    // In multi-session mode, delete non-official sessions so unlinking frees the slot immediately
+    if (process.env.WAHA_MULTI_SESSION === 'true' && targetSession !== 'cafeqr_official') {
+      await wahaClient.deleteSession(targetSession).catch(err => {
+        if (Number(err.status) !== 404) {
+          logger.warn({ session: targetSession, err: err.message }, '[WhatsApp Gateway] Post-logout delete warning');
+        }
       });
-    }, 1000);
+    }
 
     return res.json({
       success: true,
@@ -750,14 +859,43 @@ app.post('/api/clear-contact-session', (req, res) => {
 app.get('/health', async (req, res) => {
   try {
     const targetSession = resolveWahaSession();
-    const [pingResult, sessionInfo] = await Promise.all([
+    const [pingResult, allSessions] = await Promise.all([
       wahaClient.ping(5).catch(err => ({ ok: false, reachable: false, status: 'UNREACHABLE', error: err.message })),
-      wahaClient.getSession(targetSession).catch(err => ({ status: 'UNKNOWN', error: err.message }))
+      listAllSessions()
     ]);
 
-    const isConnected = sessionInfo?.status === 'WORKING';
-    const legacyStatus = isConnected ? 'CONNECTED' : (sessionInfo?.status === 'SCAN_QR_CODE' ? 'SCAN_QR' : 'DISCONNECTED');
-    const phone = sessionInfo?.me?.id ? sessionInfo.me.id.split('@')[0].split(':')[0] : null;
+    if (allSessions) {
+      const summary = { total: allSessions.length, working: 0, scanning: 0, failed: 0, stopped: 0 };
+      const sessions = allSessions.filter(s => s && s.name).map(s => {
+        if (s.status === 'WORKING') summary.working++;
+        else if (s.status === 'SCAN_QR_CODE') summary.scanning++;
+        else if (s.status === 'FAILED') summary.failed++;
+        else summary.stopped++;
+
+        return {
+          sessionId: s.name,
+          status: mapLegacyStatus(s.status),
+          phone: extractSessionPhone(s)
+        };
+      });
+
+      const defaultEntry = allSessions.find(s => s && s.name === targetSession);
+      return res.json({
+        status: 'UP',
+        totalSessions: sessions.length,
+        sessions,
+        waha: {
+          reachable: Boolean(pingResult && pingResult.reachable),
+          status: summary.working > 0 ? 'WORKING' : (defaultEntry?.status || allSessions[0]?.status || 'NONE'),
+          summary
+        },
+        uptime: process.uptime()
+      });
+    }
+
+    const sessionInfo = await wahaClient.getSession(targetSession).catch(err => ({ status: 'UNKNOWN', error: err.message }));
+    const legacyStatus = mapLegacyStatus(sessionInfo?.status);
+    const phone = extractSessionPhone(sessionInfo);
 
     res.json({
       status: 'UP',
@@ -793,20 +931,30 @@ async function startGateway() {
     console.log(`[GATEWAY_STARTUP] Multi-tenant WhatsApp Gateway listening on port ${PORT}`);
     logger.info(`[WhatsApp Gateway] Multi-tenant server running on port ${PORT}`);
 
-    // Asynchronously ensure WAHA is reachable and auto-start sessions in background
+    // Asynchronously ensure WAHA is reachable and auto-start only needed sessions
     (async () => {
       try {
         const pingRes = await wahaClient.ping(50);
         logger.info({ pingRes }, '[WhatsApp Gateway] WAHA cold-start ping completed');
-        await Promise.allSettled([
-          wahaClient.startSession('cafe_qr_orders'),
-          wahaClient.startSession('cafeqr_official')
-        ]);
-        logger.info('[WhatsApp Gateway] Background auto-start completed for default sessions');
+        const bootSessions = process.env.WAHA_MULTI_SESSION === 'true'
+          ? ['cafeqr_official']
+          : ['cafe_qr_orders', 'cafeqr_official'];
+        await Promise.allSettled(bootSessions.map(s => wahaClient.startSession(s)));
+        logger.info({ bootSessions }, '[WhatsApp Gateway] Background auto-start completed');
       } catch (err) {
         logger.warn({ err: err.message }, '[WhatsApp Gateway] Background WAHA initialization notice');
       }
     })();
+
+    // Periodically reap idle unpaired QR sessions (me === null && status !== WORKING)
+    const reaperTimer = setInterval(() => {
+      reapUnpairedSessions().catch(err => {
+        logger.warn({ err: err.message }, '[WhatsApp Gateway Reaper] Sweep failed');
+      });
+    }, REAPER_INTERVAL_MS);
+    if (typeof reaperTimer.unref === 'function') {
+      reaperTimer.unref();
+    }
   });
   return server;
 }
@@ -823,6 +971,9 @@ module.exports = {
   wahaClient,
   resolveWahaSession,
   startGateway,
+  reapUnpairedSessions,
+  pairingSessions,
+  lastRecoveryAt,
   messageStatusCache,
   sessionStatusCache,
   verifyWebhookSignature

@@ -424,6 +424,45 @@ async function runAllMilestone3Tests() {
     assert.strictEqual(res.body.data.phone, '9496958200');
   });
 
+  await runTest('/api/send-bill: lists sessions once to avoid 404 probes on missing fallback sessions', async () => {
+    const requestedPaths = [];
+    const mockWaha = await createEphemeralServer((req, res) => {
+      requestedPaths.push(req.url);
+      if (req.url === '/api/sessions?all=true') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([{ name: 'org_branch_live', status: 'WORKING' }]));
+      } else if (req.url === '/api/sendText') {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 'bill_no_404_msg', status: 'sent' }));
+      } else {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Not Found' }));
+      }
+    });
+
+    process.env.WAHA_MULTI_SESSION = 'true';
+    const { wahaClient: serverWahaClient } = require('./server');
+    serverWahaClient.baseUrl = mockWaha.baseUrl;
+    const gateway = await createTestAppServer(app);
+
+    const res = await makeHttpRequest(`${gateway.baseUrl}/api/send-bill`, {
+      method: 'POST',
+      body: {
+        sessionId: 'org_missing',
+        fallbackSessionId: 'client_missing',
+        phone: '9496958200',
+        text: 'Hello'
+      }
+    });
+
+    await gateway.close();
+    await mockWaha.close();
+    delete process.env.WAHA_MULTI_SESSION;
+
+    assert.strictEqual(res.statusCode, 503);
+    assert.deepStrictEqual(requestedPaths, ['/api/sessions?all=true']);
+  });
+
   await runTest('/api/send-bill: returns HTTP 503 when all candidate sessions are disconnected', async () => {
     const mockWaha = await createEphemeralServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });

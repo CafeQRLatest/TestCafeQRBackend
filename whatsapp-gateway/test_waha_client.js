@@ -773,12 +773,23 @@ async function runAllTests() {
     assert.strictEqual(res.body.user.name, 'Cafe Mocha POS');
   });
 
-  await runTest('GET /api/status accurately maps SCAN_QR_CODE, STARTING, and STOPPED', async () => {
+  await runTest('GET /api/status accurately maps SCAN_QR_CODE, STARTING, STOPPED, and FAILED without side effects', async () => {
     let mockStatus = 'SCAN_QR_CODE';
+    let mutatingCalls = 0;
     const mockWaha = await createMockWahaServer({
       'GET /api/sessions/cafe_qr_orders': (req, res) => {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ name: 'cafe_qr_orders', status: mockStatus }));
+      },
+      'POST /api/sessions/start': (req, res) => {
+        mutatingCalls++;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'STARTING' }));
+      },
+      'DELETE /api/sessions/cafe_qr_orders': (req, res) => {
+        mutatingCalls++;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({}));
       }
     });
 
@@ -807,20 +818,102 @@ async function runAllTests() {
     assert.strictEqual(resStarting.status, 'CONNECTING');
     assert.strictEqual(resStarting.hasQr, true);
 
-    // 3. STOPPED -> auto-starts session, returns CONNECTING with hasQr: true
+    // 3. STOPPED -> read-only DISCONNECTED with hasQr: false (no auto-start)
     mockStatus = 'STOPPED';
     const resStopped = await queryStatus();
-    assert.strictEqual(resStopped.status, 'CONNECTING');
-    assert.strictEqual(resStopped.hasQr, true);
+    assert.strictEqual(resStopped.status, 'DISCONNECTED');
+    assert.strictEqual(resStopped.hasQr, false);
 
-    // 4. FAILED -> auto-recovers session, returns CONNECTING with hasQr: true
+    // 4. FAILED -> read-only DISCONNECTED with hasQr: false (no DELETE/wipe)
     mockStatus = 'FAILED';
     const resFailed = await queryStatus();
-    assert.strictEqual(resFailed.status, 'CONNECTING');
-    assert.strictEqual(resFailed.hasQr, true);
+    assert.strictEqual(resFailed.status, 'DISCONNECTED');
+    assert.strictEqual(resFailed.hasQr, false);
+    assert.strictEqual(mutatingCalls, 0, 'GET /api/status must not start or delete sessions');
 
     await gateway.close();
     await mockWaha.close();
+  });
+
+  await runTest('reapUnpairedSessions deletes only idle unpaired sessions past TTL', async () => {
+    const deleted = [];
+    const mockWaha = await createMockWahaServer({
+      'GET /api/sessions': (req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([
+          { name: 'cafeqr_official', status: 'STOPPED', me: null },
+          { name: 'org_working', status: 'WORKING', me: { id: '911111111111@c.us' } },
+          { name: 'org_failed_with_auth', status: 'FAILED', me: { id: '912222222222@c.us' } },
+          { name: 'org_abandoned', status: 'SCAN_QR_CODE', me: null }
+        ]));
+      },
+      'DELETE /api/sessions/org_abandoned': (req, res) => {
+        deleted.push('org_abandoned');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({}));
+      }
+    });
+
+    const { wahaClient: serverWahaClient, reapUnpairedSessions, pairingSessions } = require('./server');
+    serverWahaClient.baseUrl = mockWaha.baseUrl;
+    pairingSessions.clear();
+
+    // First sweep records org_abandoned (grace period starts)
+    const first = await reapUnpairedSessions(1000, 15 * 60 * 1000);
+    assert.deepStrictEqual(first.deleted, []);
+    // Before TTL expires -> nothing deleted
+    const mid = await reapUnpairedSessions(1000 + 10 * 60 * 1000, 15 * 60 * 1000);
+    assert.deepStrictEqual(mid.deleted, []);
+    // Past TTL -> only org_abandoned deleted
+    const after = await reapUnpairedSessions(1000 + 16 * 60 * 1000, 15 * 60 * 1000);
+    assert.deepStrictEqual(after.deleted, ['org_abandoned']);
+    assert.deepStrictEqual(deleted, ['org_abandoned']);
+
+    await mockWaha.close();
+  });
+
+  await runTest('GET /health reports all sessions and summary when /api/sessions?all=true is supported', async () => {
+    const mockWaha = await createMockWahaServer({
+      'GET /api/server/version': (req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ version: '2026.11.1', engine: 'NOWEB' }));
+      },
+      'GET /api/sessions': (req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([
+          { name: 'cafeqr_official', status: 'WORKING', me: { id: '918848603347@c.us' } },
+          { name: 'org_a', status: 'SCAN_QR_CODE', me: null },
+          { name: 'org_b', status: 'FAILED', me: null }
+        ]));
+      }
+    });
+
+    const { wahaClient: serverWahaClient } = require('./server');
+    serverWahaClient.baseUrl = mockWaha.baseUrl;
+    const gateway = await createTestAppServer(app);
+
+    const res = await new Promise((resolve, reject) => {
+      http.get(`${gateway.baseUrl}/health`, (resp) => {
+        let data = '';
+        resp.on('data', chunk => { data += chunk; });
+        resp.on('end', () => resolve({ status: resp.statusCode, body: JSON.parse(data) }));
+      }).on('error', reject);
+    });
+
+    await gateway.close();
+    await mockWaha.close();
+
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.body.status, 'UP');
+    assert.strictEqual(res.body.totalSessions, 3);
+    assert.strictEqual(res.body.waha.status, 'WORKING');
+    assert.deepStrictEqual(res.body.waha.summary, {
+      total: 3,
+      working: 1,
+      scanning: 1,
+      failed: 1,
+      stopped: 0
+    });
   });
 
   await runTest('GET /api/qr returns { success: true, status: "CONNECTED", message: "Already connected" } when paired', async () => {
