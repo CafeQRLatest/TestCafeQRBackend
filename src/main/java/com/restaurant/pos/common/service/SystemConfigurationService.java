@@ -272,6 +272,7 @@ public class SystemConfigurationService {
                 .purchaseEnabled(true)
                 .barcodeScannerEnabled(false)
                 .userGuideEnabled(false)
+                .billMergeEnabled(false)
                 .payrollEnabled(false)
                 .mcpEnabled(false)
                 .takeawayAutoPrintKotOnSettle(false)
@@ -336,6 +337,7 @@ public class SystemConfigurationService {
                 .discountEnabled(source.isDiscountEnabled())
                 .barcodeScannerEnabled(source.isBarcodeScannerEnabled())
                 .userGuideEnabled(source.isUserGuideEnabled())
+                .billMergeEnabled(source.isBillMergeEnabled())
                 .payrollEnabled(source.isPayrollEnabled())
                 .mcpEnabled(source.isMcpEnabled())
                 .takeawayAutoPrintKotOnSettle(source.isTakeawayAutoPrintKotOnSettle())
@@ -515,6 +517,7 @@ public class SystemConfigurationService {
                 .posProductListingEnabled(entity.isPosProductListingEnabled())
                 .discountEnabled(entity.isDiscountEnabled())
                 .userGuideEnabled(entity.isUserGuideEnabled())
+                .billMergeEnabled(entity.isBillMergeEnabled())
                 .barcodeScannerEnabled(isFeatureEnabled(entity.getClientId(), orgId, ModuleName.BARCODE_SCANNER, entity.isBarcodeScannerEnabled()))
                 .payrollEnabled(entity.isPayrollEnabled())
                 .mcpEnabled(MCP_AVAILABLE && entity.isMcpEnabled())
@@ -607,6 +610,7 @@ public class SystemConfigurationService {
         entity.setDiscountEnabled(dto.isDiscountEnabled());
         entity.setBarcodeScannerEnabled(dto.isBarcodeScannerEnabled());
         entity.setUserGuideEnabled(dto.isUserGuideEnabled());
+        entity.setBillMergeEnabled(dto.isBillMergeEnabled());
         entity.setPayrollEnabled(dto.isPayrollEnabled());
         entity.setMcpEnabled(MCP_AVAILABLE && dto.isMcpEnabled());
         entity.setTakeawayAutoPrintKotOnSettle(dto.isTakeawayAutoPrintKotOnSettle());

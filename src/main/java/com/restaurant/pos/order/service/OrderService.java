@@ -250,6 +250,7 @@ public class OrderService {
                 .orderDiscountValue(order.getOrderDiscountValue())
                 .requestedRoundOff(isCreditOrder ? BigDecimal.ZERO : order.getRoundOffAmount())
                 .roundOffMode(isCreditOrder ? "DISABLED" : order.getRoundOffMode())
+                .roundOffFixed(!isCreditOrder && order.isRoundOffFixed())
                 .orgId(order.getOrgId())
                 .build();
 
@@ -337,6 +338,22 @@ public class OrderService {
      * before recalculating; otherwise 10.50 would be taken off the pre-tax price and the invoice would come out
      * lower than the amount the customer was asked to pay.
      */
+    /**
+     * Adds a merged bill's discount share on top of the order's current discount and returns the new
+     * pre-round-off total. Settling with the same face discount reproduces exactly this total.
+     */
+    BigDecimal applyBillDiscount(Order order, BigDecimal discountShare) {
+        if (discountShare != null && discountShare.signum() > 0) {
+            BigDecimal current = order.getTotalDiscountAmount() != null ? order.getTotalDiscountAmount()
+                    : BigDecimal.ZERO;
+            applyRequestedFaceDiscount(order, current.add(discountShare));
+        }
+        order.setRoundOffAmount(BigDecimal.ZERO);
+        order.setRoundOffFixed(true);
+        recalculateOrderTotals(order);
+        return preRoundOffTotal(order);
+    }
+
     private void applyRequestedFaceDiscount(Order order, BigDecimal requestedFaceTotal) {
         String storedType = order.getOrderDiscountType();
         BigDecimal storedValue = order.getOrderDiscountValue();
@@ -2823,6 +2840,7 @@ public class OrderService {
         newOrder.setTerminalId(oldOrder.getTerminalId());
         newOrder.setOrderSource(oldOrder.getOrderSource());
         newOrder.setOriginalOrderId(oldOrder.getId());
+        newOrder.setBillGroupId(oldOrder.getBillGroupId());
         newOrder.setRevisionNumber((oldOrder.getRevisionNumber() != null ? oldOrder.getRevisionNumber() : 0) + 1);
         newOrder.setDailyBillNo(originalDailyBillNo);
         newOrder.setInvoiceNo(originalInvoiceNo);
@@ -3359,6 +3377,8 @@ public class OrderService {
             order.setRoundOffMode(safeRequest.getRoundOffMode());
         }
 
+        order.setRoundOffFixed(safeRequest.isRoundOffFixed());
+
         recalculateOrderTotals(order);
 
         // Attach or update customer from settle request (e.g. kitchen/table orders settled from payment popup)
@@ -3497,7 +3517,7 @@ public class OrderService {
         enqueueCloudPrintJobs(hydrated);
 
         try {
-            if (hydrated.getOrderType() == OrderType.SALE) {
+            if (hydrated.getOrderType() == OrderType.SALE && !safeRequest.isSuppressNotifications()) {
                 pushNotificationService.sendOrderSettledPush(hydrated);
             }
         } catch (Exception ex) {
@@ -3508,7 +3528,7 @@ public class OrderService {
             boolean deferWhatsApp = Boolean.TRUE.equals(safeRequest.getDeferWhatsAppDispatch());
             if (whatsAppService != null && deferWhatsApp) {
                 whatsAppService.reserveForClientDispatch(hydrated.getId());
-            } else if (whatsAppService != null) {
+            } else if (whatsAppService != null && !safeRequest.isSuppressNotifications()) {
                 whatsAppService.sendOrderSettledBillAsync(hydrated);
             }
         } catch (Exception ex) {
@@ -3613,7 +3633,7 @@ public class OrderService {
             boolean deferWhatsApp = Boolean.TRUE.equals(safeRequest.getDeferWhatsAppDispatch());
             if (whatsAppService != null && deferWhatsApp) {
                 whatsAppService.reserveForClientDispatch(hydrated.getId());
-            } else if (whatsAppService != null) {
+            } else if (whatsAppService != null && !safeRequest.isSuppressNotifications()) {
                 whatsAppService.sendOrderSettledBillAsync(hydrated);
             }
         } catch (Exception ex) {
@@ -4635,7 +4655,7 @@ public class OrderService {
     }
 
     /** True when the order carries Credit Settlements receipts (e.g. a settled credit order that was edited). */
-    private boolean hasCarriedSettlements(Order order) {
+    boolean hasCarriedSettlements(Order order) {
         return order != null && order.getId() != null
                 && paymentAllocationRepository.findByOrderIdAndIsactive(order.getId(), "Y").stream()
                         .anyMatch(this::isActiveSettlementAllocation);

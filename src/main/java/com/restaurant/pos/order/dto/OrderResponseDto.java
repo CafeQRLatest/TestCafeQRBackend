@@ -190,6 +190,8 @@ public class OrderResponseDto {
 
     @Schema(description = "UUID of the original order this was revised from (null if not a revision)")
     private UUID originalOrderId;
+    private UUID billGroupId;
+    private String billNo;
 
     @Schema(description = "User who created the order")
     private String createdBy;

@@ -106,6 +106,9 @@ public interface OrderRepository extends JpaRepository<Order, UUID>, JpaSpecific
      * No entity graph on purpose: lines are fetched lazily after the lock, which keeps the lock on
      * the orders row only (PostgreSQL refuses FOR UPDATE on the nullable side of an outer join).
      */
+    /** Members of a merged bill, voided revisions included. */
+    List<Order> findByBillGroupIdAndClientIdOrderByCreatedAtAsc(UUID billGroupId, UUID clientId);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT o FROM Order o WHERE o.id = :id AND o.clientId = :clientId")
     Optional<Order> findByIdAndClientIdForUpdate(@Param("id") UUID id, @Param("clientId") UUID clientId);

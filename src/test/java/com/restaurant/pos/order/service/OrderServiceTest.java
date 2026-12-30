@@ -64,6 +64,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class OrderServiceTest {
@@ -84,6 +85,9 @@ class OrderServiceTest {
 
         private UUID clientId;
         private UUID orgId;
+
+        private com.restaurant.pos.push.service.PushNotificationService pushNotificationService;
+        private com.restaurant.pos.whatsapp.service.WhatsAppService whatsAppService;
 
         @BeforeEach
         void setUp() {
@@ -120,6 +124,9 @@ class OrderServiceTest {
                                 com.restaurant.pos.common.context.TimezoneResolver.class);
                 when(timezoneResolver.resolveTimezone(any(), any())).thenReturn(java.time.ZoneId.of("UTC"));
 
+                pushNotificationService = mock(com.restaurant.pos.push.service.PushNotificationService.class);
+                whatsAppService = mock(com.restaurant.pos.whatsapp.service.WhatsAppService.class);
+
                 orderService = new OrderService(
                                 orderRepository,
                                 invoiceRepository,
@@ -141,7 +148,7 @@ class OrderServiceTest {
                                 new ObjectMapper(),
                                 new com.restaurant.pos.common.service.BranchContextService(),
                                 mock(com.restaurant.pos.auth.repository.UserRepository.class),
-                                mock(com.restaurant.pos.push.service.PushNotificationService.class),
+                                pushNotificationService,
                                 timezoneResolver,
                                 mock(CurrencyRepository.class),
                                 new com.restaurant.pos.common.service.CurrencyScaleService(mock(CurrencyRepository.class)),
@@ -150,6 +157,7 @@ class OrderServiceTest {
                                 mock(org.springframework.context.ApplicationContext.class),
                                 mock(org.springframework.context.ApplicationEventPublisher.class),
                                 orderTableService);
+                org.springframework.test.util.ReflectionTestUtils.setField(orderService, "whatsAppService", whatsAppService);
 
                 clientId = UUID.randomUUID();
                 orgId = UUID.randomUUID();
@@ -465,6 +473,57 @@ class OrderServiceTest {
                                 "Invoice amount corrected after discount/roundoff");
                 verify(accountingPostingService, never()).reverseInvoice(eq(invoice),
                                 eq("Invoice amount corrected after discount/roundoff"));
+        }
+
+        @Test
+        void suppressedSettleSendsNoPushOrWhatsApp() {
+                UUID orderId = UUID.randomUUID();
+                UUID invoiceId = UUID.randomUUID();
+
+                Order order = Order.builder()
+                                .id(orderId)
+                                .orderNo("SO-1")
+                                .orderType(OrderType.SALE)
+                                .orderStatus("BILLED")
+                                .paymentStatus("PENDING")
+                                .grandTotal(new BigDecimal("118.00"))
+                                .totalTaxAmount(new BigDecimal("18.00"))
+                                .build();
+                order.setClientId(clientId);
+                order.setOrgId(orgId);
+
+                Invoice invoice = Invoice.builder()
+                                .id(invoiceId)
+                                .orderId(orderId)
+                                .invoiceNo("INV-1")
+                                .status("UNPAID")
+                                .docStatus("COMPLETED")
+                                .isPaid(false)
+                                .totalAmount(new BigDecimal("118.00"))
+                                .amountDue(new BigDecimal("118.00"))
+                                .build();
+                invoice.setClientId(clientId);
+                invoice.setOrgId(orgId);
+
+                when(orderRepository.findByIdAndClientIdAndOrgId(orderId, clientId, orgId))
+                                .thenReturn(Optional.of(order));
+                when(orderRepository.save(any(Order.class))).thenAnswer(invocation -> invocation.getArgument(0));
+                when(invoiceRepository.findByOrderId(orderId)).thenReturn(List.of(invoice));
+                when(invoiceRepository.save(any(Invoice.class))).thenAnswer(invocation -> invocation.getArgument(0));
+                when(sequenceService.generateNextSequence(DocumentType.INBOUND_PAYMENT)).thenReturn("PAY-1");
+                when(paymentRepository.save(any(Payment.class))).thenAnswer(invocation -> invocation.getArgument(0));
+                when(customerRepository.findByClientIdAndOrderLink(eq(clientId), any(), any())).thenReturn(List.of());
+
+                OrderSettleRequest request = new OrderSettleRequest();
+                request.setPaymentMethod("CASH");
+                request.setDiscountAmount(new BigDecimal("50.00"));
+                request.setAmountPaid(new BigDecimal("68.00"));
+                request.setSuppressNotifications(true);
+
+                Order settled = orderService.settleOrder(orderId, request);
+
+                assertThat(settled.getOrderStatus()).isEqualTo("COMPLETED");
+                verifyNoInteractions(pushNotificationService, whatsAppService);
         }
 
         private Order settleOrderWithLines(List<com.restaurant.pos.order.domain.OrderLine> lines,
@@ -1488,6 +1547,24 @@ class OrderServiceTest {
                                 .unitPrice(new BigDecimal("10.00"))
                                 .build());
                 return updates;
+        }
+
+        @Test
+        void revisionKeepsBillGroupId() {
+                UUID orderId = UUID.randomUUID();
+                UUID tableId = UUID.randomUUID();
+                UUID productId = UUID.randomUUID();
+                Order original = editableOrderWithTable(orderId, tableId, productId);
+                UUID billGroupId = UUID.randomUUID();
+                original.setBillGroupId(billGroupId);
+                when(tableRepository.findByIdAndClientIdAndOrgId(tableId, clientId, orgId))
+                                .thenReturn(Optional.of(com.restaurant.pos.table.domain.RestaurantTable.builder()
+                                                .id(tableId).tableNumber("T1").status("OCCUPIED").build()));
+
+                Order revised = orderService.updateOrder(orderId,
+                                revisionUpdates(tableId, productId, "KITCHEN", "PENDING"));
+
+                assertThat(revised.getBillGroupId()).isEqualTo(billGroupId);
         }
 
         @Test

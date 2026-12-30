@@ -286,6 +286,17 @@ public class Order extends BaseEntity {
     @Column(name = "merged_into_order_id")
     private UUID mergedIntoOrderId;
 
+    /** Set when the order was paid as part of a merged bill. */
+    @Column(name = "bill_group_id")
+    private UUID billGroupId;
+
+    @Formula("(SELECT b.bill_no FROM bill_groups b WHERE b.id = bill_group_id)")
+    private String billNo;
+
+    /** Transient: a merged bill decided this order's round-off; recalculation must not replace it. */
+    @Transient
+    private boolean roundOffFixed;
+
     @Column(name = "revision_number")
     @Builder.Default
     private Integer revisionNumber = 0;

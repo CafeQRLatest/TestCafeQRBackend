@@ -281,10 +281,95 @@ public class PrintJobService {
         return dto;
     }
 
+    /**
+     * One BILL job for a merged bill. It is filed under the first order, but its payload has its own id so a
+     * print station does not take it for that order's bill (and skip it as already printed).
+     */
+    @Transactional
+    public PrintJob enqueueCombinedBill(List<Order> orders, String billNo,
+                                        List<com.restaurant.pos.order.dto.OrderPaymentDto> payments) {
+        if (orders == null || orders.isEmpty()) {
+            throw new BusinessException("There are no orders on this bill to print.");
+        }
+        Order first = orders.get(0);
+        String combinedId = "bill-" + orders.stream().map(order -> order.getId().toString()).sorted()
+                .collect(java.util.stream.Collectors.joining("-"));
+        List<Map<String, Object>> snapshots = orders.stream()
+                .map(order -> orderSnapshot(order, PrintJobKind.BILL)).toList();
+
+        Map<String, Object> combined = new LinkedHashMap<>(snapshots.get(0));
+        combined.put("id", combinedId);
+        combined.put("isCombinedBill", true);
+        combined.put("orderNo", billNo != null ? billNo : "Merged bill");
+        combined.put("order_no", combined.get("orderNo"));
+        combined.put("billNo", billNo);
+        String invoices = joined(orders, Order::getInvoiceNo, ", ");
+        combined.put("invoiceNo", invoices);
+        combined.put("invoice_no", invoices);
+        String tables = joined(orders, Order::getTableNumber, " + ");
+        combined.put("tableNumber", tables);
+        combined.put("table_number", tables);
+        combined.remove("dailyBillNo");
+        combined.remove("daily_bill_no");
+        putSum(combined, orders, Order::getTotalAmount, "totalAmount", "total_amount");
+        putSum(combined, orders, Order::getGrandTotal, "grandTotal", "grand_total");
+        putSum(combined, orders, Order::getTotalTaxAmount, "totalTaxAmount", "total_tax_amount");
+        putSum(combined, orders, Order::getTotalDiscountAmount, "totalDiscountAmount", "total_discount_amount");
+        putSum(combined, orders, Order::getRoundOffAmount, "roundOffAmount", "round_off_amount");
+
+        List<Object> lines = snapshots.stream()
+                .flatMap(snapshot -> ((List<?>) snapshot.get("lines")).stream())
+                .collect(java.util.stream.Collectors.toList());
+        combined.put("lines", lines);
+        combined.put("orderLines", lines);
+        combined.put("order_items", lines);
+
+        List<Map<String, Object>> sections = new java.util.ArrayList<>();
+        for (int i = 0; i < orders.size(); i++) {
+            Order order = orders.get(i);
+            Map<String, Object> section = new LinkedHashMap<>();
+            section.put("tableLabel", order.getTableNumber());
+            section.put("invoiceNo", order.getInvoiceNo());
+            section.put("orderNo", order.getOrderNo());
+            section.put("lines", snapshots.get(i).get("lines"));
+            section.put("total", amount(order.getGrandTotal()).subtract(amount(order.getRoundOffAmount())));
+            sections.add(section);
+        }
+        combined.put("billSections", sections);
+        combined.put("payments", payments == null ? List.of() : payments);
+
+        UUID clientId = first.getClientId() != null ? first.getClientId() : TenantContext.getCurrentTenant();
+        String dedupeKey = combinedId.substring(0, Math.min(41, combinedId.length())) + ":BILL:manual:" + UUID.randomUUID();
+        return persistJob(first, combined, PrintJobKind.BILL, "manual", dedupeKey, clientId, null);
+    }
+
+    private static String joined(List<Order> orders, java.util.function.Function<Order, String> field, String separator) {
+        return orders.stream().map(field).filter(value -> value != null && !value.isBlank())
+                .collect(java.util.stream.Collectors.joining(separator));
+    }
+
+    private static java.math.BigDecimal amount(java.math.BigDecimal value) {
+        return value != null ? value : java.math.BigDecimal.ZERO;
+    }
+
+    private static void putSum(Map<String, Object> target, List<Order> orders,
+                               java.util.function.Function<Order, java.math.BigDecimal> field, String... keys) {
+        java.math.BigDecimal sum = orders.stream().map(order -> amount(field.apply(order)))
+                .reduce(java.math.BigDecimal.ZERO, java.math.BigDecimal::add);
+        for (String key : keys) {
+            target.put(key, sum);
+        }
+    }
+
     private PrintJob createJob(Order order, PrintJobKind kind, String reason, String dedupeKey, UUID clientId, String printerProfileId) {
+        return persistJob(order, null, kind, reason, dedupeKey, clientId, printerProfileId);
+    }
+
+    private PrintJob persistJob(Order order, Map<String, Object> snapshot, PrintJobKind kind, String reason,
+                                String dedupeKey, UUID clientId, String printerProfileId) {
         try {
             Map<String, Object> payloadMap = new LinkedHashMap<>();
-            payloadMap.put("order", orderSnapshot(order, kind));
+            payloadMap.put("order", snapshot != null ? snapshot : orderSnapshot(order, kind));
             payloadMap.put("jobKind", kind.name().toLowerCase());
             payloadMap.put("reason", reason == null ? "auto" : reason);
             payloadMap.put("restaurant", buildRestaurantDetails(clientId, order.getOrgId()));

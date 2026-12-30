@@ -445,11 +445,28 @@ public class OrderCalculationService {
                 .build();
     }
 
+    /** Round-off for an amount under the branch rules; used for the combined total of a merged bill. */
+    public BigDecimal roundOffFor(BigDecimal total, BigDecimal requested, String mode, boolean fixed,
+            ConfigurationDto config) {
+        CalculationRequest request = CalculationRequest.builder()
+                .requestedRoundOff(requested)
+                .roundOffMode(mode)
+                .roundOffFixed(fixed)
+                .build();
+        return computeRoundOff(request, config, total,
+                config != null && config.getCurrencyDecimalPlaces() != null ? config.getCurrencyDecimalPlaces() : 2);
+    }
+
     /** Computes round-off, honouring explicit request mode before falling back to config. */
     private BigDecimal computeRoundOff(CalculationRequest request, ConfigurationDto config,
                                        BigDecimal sumTotal, int dp) {
         // Round-off switched off in settings: never apply one, whatever the request or the stored order carries.
         if (config != null && !config.isRoundOffEnabled()) return BigDecimal.ZERO;
+
+        // A merged bill rounds its combined total once; this order carries the share it was given.
+        if (request.isRoundOffFixed()) {
+            return request.getRequestedRoundOff() != null ? request.getRequestedRoundOff() : BigDecimal.ZERO;
+        }
 
         // Manual limit comes from the configuration (the POS dialog enforces the same value, inclusive).
         // Without a configured limit, keep the legacy exclusive (-1.00, 1.00) bound.

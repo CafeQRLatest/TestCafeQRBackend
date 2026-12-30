@@ -30,7 +30,7 @@ import java.util.UUID;
  *      (HMAC-SHA256 via lib/auth.js) — this endpoint simply returns
  *      { verified: true, email } so the frontend knows the OTP was accepted.
  *
- * Request  { "email": "user@example.com", "otp": "123456" }
+ * Request  { "email": "user@example.com", "otp": "<6 digits>" }
  * Response 200  { "success": true, "data": { "verified": true, "email": "..." } }
  * Response 400  { "success": false, "message": "Invalid or expired OTP" }
  */

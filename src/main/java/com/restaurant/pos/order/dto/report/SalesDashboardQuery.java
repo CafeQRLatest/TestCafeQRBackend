@@ -41,6 +41,9 @@ public class SalesDashboardQuery {
     @Max(100)
     private Integer size;
 
+    /** One row per merged bill. Only for screens that can show such a row; off keeps one row per order. */
+    private boolean groupBills;
+
     public int getEffectivePage() {
         return page == null ? 0 : page;
     }

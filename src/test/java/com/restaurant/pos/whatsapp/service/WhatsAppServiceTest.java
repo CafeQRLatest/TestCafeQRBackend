@@ -101,6 +101,36 @@ class WhatsAppServiceTest {
     }
 
     @Test
+    void mergedBill_captionShowsBillNoAndCombinedTotal() {
+        UUID billId = UUID.randomUUID();
+        order.setBillGroupId(billId);
+        order.setBillNo("MB-261230-ABC123");
+        Order other = Order.builder().id(UUID.randomUUID()).orderNo("SO-2").grandTotal(new BigDecimal("60.00"))
+                .lines(new ArrayList<>()).build();
+        when(orderRepository.findByBillGroupIdAndClientIdOrderByCreatedAtAsc(billId, clientId))
+                .thenReturn(List.of(order, other));
+
+        assertTrue(service.sendOrderBillWithAttachment(orderId, "9847920009", PDF_B64, "bill.pdf", true));
+
+        verify(service).dispatchToGateway(any(), any(), any(),
+                argThat(text -> text.contains("MB-261230-ABC123") && text.contains("144.00") && !text.contains("INV-2026-0001")),
+                eq(PDF_B64), eq("bill.pdf"));
+        assertEquals("SO-1", order.getOrderNo(), "the stored order is left alone");
+    }
+
+    @Test
+    void oneMembersOwnBill_keepsItsOwnNumberAndTotal() {
+        order.setBillGroupId(UUID.randomUUID());
+        order.setBillNo("MB-261230-ABC123");
+
+        assertTrue(service.sendOrderBillWithAttachment(orderId, "9847920009", PDF_B64, null));
+
+        verify(service).dispatchToGateway(any(), any(), any(),
+                argThat(text -> text.contains("INV-2026-0001") && !text.contains("MB-261230-ABC123")),
+                eq(PDF_B64), any());
+    }
+
+    @Test
     void duplicateWithinWindow_isNotSentTwice() {
         service.sendOrderBillWithAttachment(orderId, "9847920009", PDF_B64, null);
         service.sendOrderBillWithAttachment(orderId, "9847920009", PDF_B64, null);

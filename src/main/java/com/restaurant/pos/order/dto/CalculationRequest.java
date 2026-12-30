@@ -20,4 +20,5 @@ public class CalculationRequest {
     private BigDecimal requestedRoundOff;
     private String roundOffMode;       // "AUTOMATIC", "MANUAL", or "DISABLED" — overrides config
     private UUID orgId;
+    private boolean roundOffFixed; // use requestedRoundOff as given (merged bill)
 }

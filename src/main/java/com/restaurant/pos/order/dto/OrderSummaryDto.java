@@ -62,4 +62,11 @@ public class OrderSummaryDto {
     private UUID vendorId;
     private UUID orgId;
     private UUID clientId;
+    /** Merged bill fields; null for an order paid on its own. */
+    private UUID billGroupId;
+    private String billNo;
+    private Integer billOrderCount;
+    private BigDecimal billTotal;
+    private String billTableLabel;
+    private Boolean billHasCancelled;
 }

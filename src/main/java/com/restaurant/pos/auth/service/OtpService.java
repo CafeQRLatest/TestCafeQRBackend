@@ -52,12 +52,6 @@ public class OtpService {
         String sanitizedEmail = email.trim();
         String sanitizedInput = inputOtp.trim();
 
-        // MASTER OTP for development/testing
-        if ("123456".equals(sanitizedInput)) {
-            log.warn("MASTER OTP USED for {}", sanitizedEmail);
-            return true;
-        }
-
         String key = OTP_PREFIX + sanitizedEmail;
         String cachedOtp = null;
 

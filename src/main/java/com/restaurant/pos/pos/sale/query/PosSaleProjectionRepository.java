@@ -29,6 +29,41 @@ import java.util.UUID;
 public interface PosSaleProjectionRepository extends JpaRepository<Order, UUID> {
 
     @Query(value = """
+        WITH matched AS (
+            -- One row per merged bill: its newest matching order, a cancelled one only if all are.
+            SELECT DISTINCT ON (COALESCE(o.bill_group_id, o.id)) o.id
+            FROM orders o
+            LEFT JOIN customers c ON c.id = o.customer_id AND c.client_id = o.client_id
+            LEFT JOIN credit_customers cc ON cc.id = o.credit_customer_id
+            WHERE o.client_id = :clientId
+              AND o.order_type = 'SALE'
+              AND o.isactive = 'Y'
+              AND (:orgId IS NULL OR o.org_id = CAST(:orgId AS uuid))
+              AND (:terminalId IS NULL OR o.terminal_id = CAST(:terminalId AS uuid))
+              AND o.order_date >= :fromDate
+              AND o.order_date <= :toDate
+              AND (:status IS NULL OR o.order_status = :status)
+              AND (
+                :search IS NULL
+                OR o.order_no ILIKE '%' || :search || '%'
+                OR COALESCE(o.description, '') ILIKE '%' || :search || '%'
+                OR COALESCE(o.remarks, '') ILIKE '%' || :search || '%'
+                OR COALESCE(c.name, '') ILIKE '%' || :search || '%'
+                OR COALESCE(c.phone, '') ILIKE '%' || :search || '%'
+                OR COALESCE(cc.name, '') ILIKE '%' || :search || '%'
+                OR COALESCE(cc.phone, '') ILIKE '%' || :search || '%'
+                OR EXISTS (
+                  SELECT 1 FROM invoices inv
+                  WHERE inv.order_id = o.id AND inv.invoice_no ILIKE '%' || :search || '%'
+                )
+                OR EXISTS (
+                  SELECT 1 FROM order_lines ol
+                  WHERE ol.order_id = o.id AND ol.isactive = 'Y'
+                    AND ol.product_name ILIKE '%' || :search || '%'
+                )
+              )
+            ORDER BY COALESCE(o.bill_group_id, o.id), (o.order_status = 'CANCELLED'), o.order_date DESC, o.id DESC
+        )
         SELECT
             o.id            AS orderId,
             o.order_no      AS orderNo,
@@ -55,8 +90,15 @@ public interface PosSaleProjectionRepository extends JpaRepository<Order, UUID> 
             COALESCE(o.item_count, 0) AS itemCount,
             o.created_at    AS createdAt,
             o.updated_at    AS updatedAt,
-            o.created_by    AS createdBy
-        FROM orders o
+            o.created_by    AS createdBy,
+            o.bill_group_id AS billGroupId,
+            bg.billNo       AS billNo,
+            bg.billOrderCount AS billOrderCount,
+            bg.billTotal    AS billTotal,
+            bg.billTableLabel AS billTableLabel,
+            bg.billHasCancelled AS billHasCancelled
+        FROM matched
+        JOIN orders o ON o.id = matched.id
         LEFT JOIN customers c ON c.id = o.customer_id AND c.client_id = o.client_id
         LEFT JOIN credit_customers cc ON cc.id = o.credit_customer_id
         LEFT JOIN LATERAL (
@@ -71,33 +113,17 @@ public interface PosSaleProjectionRepository extends JpaRepository<Order, UUID> 
             WHERE order_id = o.id
             ORDER BY (CASE WHEN UPPER(COALESCE(status, '')) != 'VOID' AND daily_bill_no IS NOT NULL THEN 0 WHEN daily_bill_no IS NOT NULL THEN 1 ELSE 2 END), created_at DESC LIMIT 1
         ) i ON true
-        WHERE o.client_id = :clientId
-          AND o.order_type = 'SALE'
-          AND o.isactive = 'Y'
-          AND (:orgId IS NULL OR o.org_id = CAST(:orgId AS uuid))
-          AND (:terminalId IS NULL OR o.terminal_id = CAST(:terminalId AS uuid))
-          AND o.order_date >= :fromDate
-          AND o.order_date <= :toDate
-          AND (:status IS NULL OR o.order_status = :status)
-          AND (
-            :search IS NULL
-            OR o.order_no ILIKE '%' || :search || '%'
-            OR COALESCE(o.description, '') ILIKE '%' || :search || '%'
-            OR COALESCE(o.remarks, '') ILIKE '%' || :search || '%'
-            OR COALESCE(c.name, '') ILIKE '%' || :search || '%'
-            OR COALESCE(c.phone, '') ILIKE '%' || :search || '%'
-            OR COALESCE(cc.name, '') ILIKE '%' || :search || '%'
-            OR COALESCE(cc.phone, '') ILIKE '%' || :search || '%'
-            OR EXISTS (
-              SELECT 1 FROM invoices inv
-              WHERE inv.order_id = o.id AND inv.invoice_no ILIKE '%' || :search || '%'
-            )
-            OR EXISTS (
-              SELECT 1 FROM order_lines ol
-              WHERE ol.order_id = o.id AND ol.isactive = 'Y'
-                AND ol.product_name ILIKE '%' || :search || '%'
-            )
-          )
+        LEFT JOIN LATERAL (
+            SELECT b.bill_no AS billNo,
+                   CAST(COUNT(*) AS INTEGER) AS billOrderCount,
+                   COALESCE(SUM(m.grand_total) FILTER (WHERE m.order_status <> 'CANCELLED'), 0) AS billTotal,
+                   STRING_AGG(m.table_number, ' + ' ORDER BY m.created_at, m.id) AS billTableLabel,
+                   BOOL_OR(m.order_status = 'CANCELLED') AS billHasCancelled
+            FROM orders m
+            JOIN bill_groups b ON b.id = m.bill_group_id
+            WHERE m.bill_group_id = o.bill_group_id AND m.isactive = 'Y' AND m.order_status <> 'VOID'
+            GROUP BY b.bill_no
+        ) bg ON true
         ORDER BY o.order_date DESC, o.created_at DESC
         """, nativeQuery = true)
     Slice<PosSaleSummaryView> findSalesHistorySlice(

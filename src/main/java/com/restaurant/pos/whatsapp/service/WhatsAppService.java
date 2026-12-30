@@ -112,7 +112,7 @@ public class WhatsAppService {
                     order.getId());
             return false;
         }
-        return dispatchBill(order, null);
+        return dispatchBill(order, null, false);
     }
 
     @Transactional(readOnly = true)
@@ -126,6 +126,13 @@ public class WhatsAppService {
      */
     @Transactional(readOnly = true)
     public boolean sendOrderBillWithAttachment(java.util.UUID orderId, String explicitPhone, String pdfBase64, String filename) {
+        return sendOrderBillWithAttachment(orderId, explicitPhone, pdfBase64, filename, false);
+    }
+
+    /** @param mergedBill the attached PDF is the whole merged bill, so the message carries its number and total. */
+    @Transactional(readOnly = true)
+    public boolean sendOrderBillWithAttachment(java.util.UUID orderId, String explicitPhone, String pdfBase64,
+                                               String filename, boolean mergedBill) {
         log.info("[WhatsAppService] sendOrderBillWithAttachment called for orderId: {}, explicitPhone: {}, hasPdf: {}",
                 orderId, explicitPhone, pdfBase64 != null && !pdfBase64.isBlank());
         if (orderId == null) return false;
@@ -141,10 +148,10 @@ public class WhatsAppService {
         if (explicitPhone != null && !explicitPhone.isBlank()) {
             order.setCustomerPhone(explicitPhone);
         }
-        return dispatchBill(order, filename);
+        return dispatchBill(order, filename, mergedBill);
     }
 
-    private boolean dispatchBill(Order order, String requestedFilename) {
+    private boolean dispatchBill(Order order, String requestedFilename, boolean mergedBill) {
         try {
             if (order.getLines() == null || !org.hibernate.Hibernate.isInitialized(order.getLines())) {
                 Order reloaded = orderRepository.findByIdWithLines(order.getId()).orElse(null);
@@ -208,6 +215,11 @@ public class WhatsAppService {
                     .orElse(invoices.get(0));
         }
 
+        if (mergedBill && order.getBillGroupId() != null) {
+            order = asMergedBill(order);
+            invoice = null;
+        }
+
         // No e-bill link: the invoice PDF is attached, and the web invoice page asks the customer to log in
         String billMessage = billFormatter.formatDigitalBill(order, invoice, org, client);
         if (billMessage.isBlank()) {
@@ -257,6 +269,27 @@ public class WhatsAppService {
             return null;
         }
         return b64;
+    }
+
+    /** A detached copy carrying the merged bill's number and total, for the message text only. */
+    private Order asMergedBill(Order order) {
+        java.math.BigDecimal total = orderRepository
+                .findByBillGroupIdAndClientIdOrderByCreatedAtAsc(order.getBillGroupId(), order.getClientId())
+                .stream()
+                .filter(member -> member.isActive()
+                        && !"VOID".equalsIgnoreCase(member.getOrderStatus())
+                        && !"CANCELLED".equalsIgnoreCase(member.getOrderStatus())
+                        && !String.valueOf(member.getOrderNo()).contains("_VOID_"))
+                .map(member -> member.getGrandTotal() != null ? member.getGrandTotal() : java.math.BigDecimal.ZERO)
+                .reduce(java.math.BigDecimal.ZERO, java.math.BigDecimal::add);
+        Order bill = order.toBuilder()
+                .orderNo(order.getBillNo() != null ? order.getBillNo() : order.getOrderNo())
+                .grandTotal(total)
+                .dailyBillNo(null)
+                .build();
+        bill.setClientId(order.getClientId());
+        bill.setOrgId(order.getOrgId());
+        return bill;
     }
 
     static String resolvePdfFilename(String requested, Invoice invoice, Order order) {

@@ -776,8 +776,8 @@ public class PosSaleQueryService {
 
         String normalizedStatus = (status != null && !status.isBlank()) ? status.trim().toUpperCase() : null;
 
-        Pageable pageable = PageRequest.of(clampedPage, clampedSize,
-                Sort.by(Sort.Order.desc("order_date"), Sort.Order.desc("created_at")));
+        // No Sort here: the query orders its rows itself, and Spring Data cannot append to a WITH query.
+        Pageable pageable = PageRequest.of(clampedPage, clampedSize);
 
         return projectionRepository.findSalesHistorySlice(
                 ctx.clientId(), ctx.orgId(), terminalId,

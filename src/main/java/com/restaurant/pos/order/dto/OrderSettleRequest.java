@@ -65,6 +65,14 @@ public class OrderSettleRequest {
     @Schema(description = "If true, skips immediate WhatsApp dispatch on settlement so client can dispatch official post-settlement PDF")
     private Boolean deferWhatsAppDispatch = false;
 
+    /** Set by the server only (merged bill): keep this order's round-off as given. */
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private boolean roundOffFixed;
+
+    /** Set by the server only (merged bill): the bill sends one notification itself. */
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private boolean suppressNotifications;
+
     @Data
     @Schema(description = "Split payment item details")
     public static class PaymentSplitRequest {
