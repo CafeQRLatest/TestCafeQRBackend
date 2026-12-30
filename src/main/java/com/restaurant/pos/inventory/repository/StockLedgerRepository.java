@@ -39,5 +39,19 @@ public interface StockLedgerRepository extends JpaRepository<StockLedger, UUID> 
     List<StockLedger> findByOrgIdAndProductIdAndTransactionDateBetweenOrderByTransactionDateAsc(
             UUID orgId, UUID productId, LocalDateTime from, LocalDateTime to);
 
+    /** Variants of a product that have ever moved stock in an org. */
+    @org.springframework.data.jpa.repository.Query("select distinct l.variantId from StockLedger l "
+            + "where l.orgId = :orgId and l.productId = :productId and l.variantId is not null")
+    List<UUID> findVariantIds(@org.springframework.data.repository.query.Param("orgId") UUID orgId,
+                              @org.springframework.data.repository.query.Param("productId") UUID productId);
+
+    /** Last costed movement of the base product before a date: the cost carried into a report period. */
+    java.util.Optional<StockLedger> findFirstByOrgIdAndProductIdAndVariantIdIsNullAndCostAfterIsNotNullAndTransactionDateBeforeOrderByTransactionDateDesc(
+            UUID orgId, UUID productId, LocalDateTime before);
+
+    /** The same for one variant. */
+    java.util.Optional<StockLedger> findFirstByOrgIdAndProductIdAndVariantIdAndCostAfterIsNotNullAndTransactionDateBeforeOrderByTransactionDateDesc(
+            UUID orgId, UUID productId, UUID variantId, LocalDateTime before);
+
     List<StockLedger> findByClientIdAndOrgIdAndTransactionDateBetweenOrderByTransactionDateAsc(UUID clientId, UUID orgId, LocalDateTime from, LocalDateTime to);
 }

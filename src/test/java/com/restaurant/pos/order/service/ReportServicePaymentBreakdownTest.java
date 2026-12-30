@@ -128,6 +128,17 @@ class ReportServicePaymentBreakdownTest {
     }
 
     @Test
+    void voidedRevisionCopyIsLeftOutEvenWhenStillMarkedCompleted() {
+        Order live = order("100.00", false);
+        payment(live, "CASH", "100.00");
+        Order copy = order("100.00", false);
+        copy.setOrderNo("SO-1_VOID_0");
+        payment(copy, "CASH", "100.00");
+
+        assertThat(breakdown(live, copy)).containsOnly(Map.entry("CASH", "100.00"));
+    }
+
+    @Test
     void paymentWithoutAllocationCountsAgainstItsOwnOrder() {
         Order order = order("100.00", false);
         payment(order, "CASH", "90.00");

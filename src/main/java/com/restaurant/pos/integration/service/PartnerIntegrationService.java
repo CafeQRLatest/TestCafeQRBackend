@@ -45,6 +45,7 @@ public class PartnerIntegrationService {
     private final DocumentSequenceService sequenceService;
     private final PrintJobService printJobService;
     private final SystemConfigurationService systemConfigurationService;
+    private final com.restaurant.pos.order.service.OrderService orderService;
 
     @Value("${cafeqr.integrations.default-webhook-secret:${CAFEQR_WEBHOOK_SECRET:cafeqr_partner_secret_2026}}")
     private String defaultWebhookSecret;
@@ -201,6 +202,10 @@ public class PartnerIntegrationService {
 
         order.setOrderStatus("CANCELLED");
         order.setRemarks((order.getRemarks() != null ? order.getRemarks() + " | " : "") + "Cancelled by partner: " + request.getCancelReason());
+        if (Boolean.TRUE.equals(order.getIsStockDeducted())) {
+            orderService.restoreStockForSale(order);
+            order.setIsStockDeducted(false);
+        }
         return orderRepository.save(order);
     }
 

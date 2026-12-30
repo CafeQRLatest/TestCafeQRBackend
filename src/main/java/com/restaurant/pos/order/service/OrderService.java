@@ -2745,9 +2745,12 @@ public class OrderService {
         oldOrder.setTableNumber(null);
         orderRepository.saveAndFlush(oldOrder);
 
-        // Reverse stock of old order if it was settled/completed
-        if (oldWasSettledSale) {
+        // Reverse the stock the old order holds. A sale can have deducted stock before it was settled
+        // (QR / kitchen orders); the revision deducts its own lines again below.
+        if (oldWasSettledSale || (isSaleOrder(oldOrder)
+                && (Boolean.TRUE.equals(oldOrder.getIsStockDeducted()) || hasStockDeductionLedger(id)))) {
             restoreStockForSale(oldOrder);
+            oldOrder.setIsStockDeducted(false);
         } else if (oldWasCompletedPurchase) {
             reverseStockIntakeForPurchase(oldOrder);
         }
@@ -5127,7 +5130,7 @@ public class OrderService {
         }
     }
 
-    void restoreStockForSale(Order order) {
+    public void restoreStockForSale(Order order) {
         UUID clientId = order.getClientId() != null
                 ? order.getClientId()
                 : TenantContext.getCurrentTenant();
@@ -5142,32 +5145,35 @@ public class OrderService {
         }
 
         if (ledgers != null && !ledgers.isEmpty()) {
-            boolean alreadyRestored = ledgers.stream()
-                    .anyMatch(l -> "SALE_VOID_RESTORE".equalsIgnoreCase(l.getTransactionType()));
-            if (alreadyRestored) {
-                log.info("Stock for order {} already restored in ledger — skipping duplicate restoration", order.getId());
-                return;
+            // Return only what is still out: deductions minus earlier restores, per warehouse and item.
+            // An order can be deducted again after a restore, so "was restored once" is not enough.
+            Map<List<Object>, BigDecimal> outstanding = new java.util.LinkedHashMap<>();
+            Map<List<Object>, com.restaurant.pos.inventory.domain.StockLedger> deductions = new HashMap<>();
+            for (com.restaurant.pos.inventory.domain.StockLedger entry : ledgers) {
+                boolean deduction = "SALE_DEDUCTION".equalsIgnoreCase(entry.getTransactionType());
+                if (entry.getQuantityChange() == null
+                        || (!deduction && !"SALE_VOID_RESTORE".equalsIgnoreCase(entry.getTransactionType()))) {
+                    continue;
+                }
+                List<Object> item = java.util.Arrays.asList(
+                        entry.getWarehouseId(), entry.getProductId(), entry.getVariantId());
+                outstanding.merge(item, entry.getQuantityChange().negate(), BigDecimal::add);
+                if (deduction) {
+                    deductions.putIfAbsent(item, entry);
+                }
             }
 
-            List<com.restaurant.pos.inventory.domain.StockLedger> deductions = ledgers.stream()
-                    .filter(l -> "SALE_DEDUCTION".equalsIgnoreCase(l.getTransactionType()))
-                    .toList();
-
-            if (!deductions.isEmpty()) {
-                log.info("Restoring stock for order {} directly from {} stock ledger deduction entries",
-                        order.getId(), deductions.size());
-                for (com.restaurant.pos.inventory.domain.StockLedger deduction : deductions) {
-                    BigDecimal returnQty = deduction.getQuantityChange() != null
-                            ? deduction.getQuantityChange().abs()
-                            : BigDecimal.ZERO;
-                    if (returnQty.signum() <= 0) continue;
+            if (!outstanding.isEmpty()) {
+                outstanding.forEach((item, returnQty) -> {
+                    com.restaurant.pos.inventory.domain.StockLedger deduction = deductions.get(item);
+                    if (deduction == null || returnQty.signum() <= 0) return;
 
                     UUID effectiveOrg = deduction.getOrgId() != null ? deduction.getOrgId() : orgId;
                     UUID effectiveClient = deduction.getClientId() != null ? deduction.getClientId() : clientId;
 
                     restoreStock(deduction.getWarehouseId(), deduction.getProductId(), deduction.getVariantId(),
                             returnQty, order, effectiveOrg, effectiveClient);
-                }
+                });
                 return;
             }
         }

@@ -314,4 +314,108 @@ class CostingServiceTest {
         assertMoney(out.unitCost(), "100");
         assertMoney(out.costAfter(), "150");
     }
+
+    private void ledgerBacksPurchaseHistory() {
+        when(stockLedgerRepository.findTop20ByOrgIdAndProductIdAndTransactionTypeInOrderByTransactionDateDesc(
+                eq(orgId), eq(productId), anyCollection()))
+                .thenAnswer(i -> {
+                    Collection<String> types = i.getArgument(2);
+                    List<StockLedger> rows = new ArrayList<>(ledger.stream()
+                            .filter(r -> types.contains(r.getTransactionType()))
+                            .toList());
+                    Collections.reverse(rows);
+                    return rows;
+                });
+    }
+
+    @Test
+    void lastPoVoidGoesBackToThePreviousReceiptPrice() {
+        config.setCostingMethod("LAST_PO");
+        ledgerBacksPurchaseHistory();
+        Product product = Product.builder().build();
+        when(productRepository.findById(productId)).thenReturn(Optional.of(product));
+        move("PURCHASE_RECEIPT", UUID.randomUUID(), "10", "100");
+        UUID secondPo = UUID.randomUUID();
+        move("PURCHASE_RECEIPT", secondPo, "10", "120");
+
+        CostResult reversal = move("PURCHASE_VOID", secondPo, "-10", "120");
+
+        assertMoney(reversal.costAfter(), "100");
+        assertMoney(stored.getLastPurchasePrice(), "100");
+        assertMoney(product.getCostPrice(), "100");
+    }
+
+    @Test
+    void lastPoVoidSkipsReceiptsThatWereVoidedEarlier() {
+        config.setCostingMethod("LAST_PO");
+        ledgerBacksPurchaseHistory();
+        move("PURCHASE_RECEIPT", UUID.randomUUID(), "10", "100");
+        UUID second = UUID.randomUUID();
+        move("PURCHASE_RECEIPT", second, "10", "120");
+        UUID third = UUID.randomUUID();
+        move("PURCHASE_RECEIPT", third, "10", "150");
+        move("PURCHASE_VOID", second, "-10", "120");
+
+        assertMoney(move("PURCHASE_VOID", third, "-10", "150").costAfter(), "100");
+    }
+
+    @Test
+    void voidingAnOlderReceiptKeepsTheLatestPriceUnderLastPo() {
+        config.setCostingMethod("LAST_PO");
+        ledgerBacksPurchaseHistory();
+        UUID first = UUID.randomUUID();
+        move("PURCHASE_RECEIPT", first, "10", "100");
+        move("PURCHASE_RECEIPT", UUID.randomUUID(), "10", "120");
+
+        assertMoney(move("PURCHASE_VOID", first, "-10", "100").costAfter(), "120");
+    }
+
+    @Test
+    void averageVoidThatEmptiesStockGoesBackToThePreviousReceiptPrice() {
+        ledgerBacksPurchaseHistory();
+        move("PURCHASE_RECEIPT", UUID.randomUUID(), "10", "100");
+        move("SALE_DEDUCTION", UUID.randomUUID(), "-10", null);
+        UUID wrongPo = UUID.randomUUID();
+        move("PURCHASE_RECEIPT", wrongPo, "10", "500");
+
+        assertMoney(move("PURCHASE_VOID", wrongPo, "-10", "500").costAfter(), "100");
+    }
+
+    @Test
+    void returnIntoNegativeStockKeepsTheNewerCost() {
+        move("PURCHASE_RECEIPT", UUID.randomUUID(), "1", "100");
+        UUID oldSale = UUID.randomUUID();
+        move("SALE_DEDUCTION", oldSale, "-6", null);
+        move("PURCHASE_RECEIPT", UUID.randomUUID(), "3", "150");
+
+        assertMoney(move("SALE_VOID_RESTORE", oldSale, "1", "0").costAfter(), "150");
+    }
+
+    @Test
+    void saleVoidReturnsTheValueThatWentOutAcrossDifferentCosts() {
+        move("PURCHASE_RECEIPT", UUID.randomUUID(), "10", "10");
+        UUID sale = UUID.randomUUID();
+        move("SALE_DEDUCTION", sale, "-1", null);
+        move("PURCHASE_RECEIPT", UUID.randomUUID(), "9", "30"); // cost 20
+        move("SALE_DEDUCTION", sale, "-1", null);
+
+        CostResult restore = move("SALE_VOID_RESTORE", sale, "2", "0");
+
+        assertMoney(restore.totalCost(), "30");
+    }
+
+    @Test
+    void voidingTwoLinesOfOneProductUsesEachLinesOwnCost() {
+        move("PURCHASE_RECEIPT", UUID.randomUUID(), "10", "100");
+        UUID po = UUID.randomUUID();
+        move("PURCHASE_RECEIPT", po, "5", "120");
+        move("PURCHASE_RECEIPT", po, "5", "200");
+
+        CostResult first = move("PURCHASE_VOID", po, "-5", "120");
+        CostResult second = move("PURCHASE_VOID", po, "-5", "200");
+
+        assertMoney(first.unitCost(), "120");
+        assertMoney(second.unitCost(), "200");
+        assertMoney(second.costAfter(), "100");
+    }
 }

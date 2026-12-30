@@ -329,7 +329,11 @@ public class ReportService {
      * order; MIXED without splits is halved CASH / ONLINE; whatever is still unpaid is shown as CREDIT
      * (credit sale) or UNASSIGNED.
      */
-    public List<PaymentBreakdownDto> getPaymentBreakdown(List<Order> orders) {
+    public List<PaymentBreakdownDto> getPaymentBreakdown(List<Order> allOrders) {
+        // Old revision copies can still be marked COMPLETED; the Overview leaves them out by number.
+        List<Order> orders = allOrders.stream()
+                .filter(o -> o.getOrderNo() == null || !o.getOrderNo().contains("_VOID_"))
+                .toList();
         int dp = orders.isEmpty()
                 ? CurrencyScaleService.FALLBACK_DECIMAL_PLACES
                 : currencyScale.decimalPlaces(orders.get(0).getClientId(), orders.get(0).getOrgId());

@@ -29,4 +29,16 @@ public class CostDetailReportDto {
     private BigDecimal valueIn;
     private BigDecimal valueOut;
     private List<CostDetailLineDto> lines;
+    /** Variants the product is priced by, for the report's variant picker. */
+    private List<Variant> variants;
+    /** Sales of a recipe item are recorded on its ingredients, not on the item itself. */
+    private boolean recipeItem;
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class Variant {
+        private UUID id;
+        private String name;
+    }
 }
