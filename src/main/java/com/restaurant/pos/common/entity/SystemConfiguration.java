@@ -72,6 +72,11 @@ public class SystemConfiguration {
     @Builder.Default
     @Column(name = "user_guide_enabled")
     private boolean userGuideEnabled = false;
+
+    /** Merge bill: take one payment for several running orders. Off by default. */
+    @Builder.Default
+    @Column(name = "bill_merge_enabled")
+    private boolean billMergeEnabled = false;
     @Builder.Default
     @Column(name = "payroll_enabled")
     private boolean payrollEnabled = false;

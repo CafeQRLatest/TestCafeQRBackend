@@ -1,6 +1,14 @@
 package com.restaurant.pos.costing.query;
 
+import com.restaurant.pos.costing.command.CostingService;
+import com.restaurant.pos.costing.domain.CostingMethod;
 import com.restaurant.pos.costing.dto.CostDetailReportDto;
+import com.restaurant.pos.product.domain.Product;
+import com.restaurant.pos.product.domain.ProductRecipe;
+import com.restaurant.pos.product.domain.VariantOption;
+import com.restaurant.pos.product.domain.VariantPricing;
+import com.restaurant.pos.product.repository.ProductRepository;
+import com.restaurant.pos.product.repository.VariantPricingRepository;
 import com.restaurant.pos.costing.repository.ProductCostRepository;
 import com.restaurant.pos.inventory.domain.StockLedger;
 import com.restaurant.pos.inventory.repository.StockAdjustmentRepository;
@@ -28,6 +36,11 @@ class CostDetailReportServiceTest {
     private final UUID product = UUID.randomUUID();
     private final UUID whA = UUID.randomUUID();
     private final UUID whB = UUID.randomUUID();
+
+    private StockLedgerRepository ledgerRepository;
+    private Product productEntity = Product.builder().build();
+    private List<VariantPricing> variantPricings = List.of();
+    private List<VariantOption> variantOptions = List.of();
 
     private StockLedger row(UUID wh, String type, String qty, String unit, String before, String after, int minute) {
         BigDecimal q = new BigDecimal(qty);
@@ -61,8 +74,16 @@ class CostDetailReportServiceTest {
         StockAdjustmentRepository adjustments = mock(StockAdjustmentRepository.class);
         when(adjustments.findAllById(anyIterable())).thenReturn(List.of());
         VariantOptionRepository variants = mock(VariantOptionRepository.class);
-        when(variants.findAllById(anyIterable())).thenReturn(List.of());
-        return new CostDetailReportService(ledger, costs, orders, transfers, adjustments, variants);
+        when(variants.findAllById(anyIterable())).thenReturn(variantOptions);
+        CostingService costing = mock(CostingService.class);
+        when(costing.resolveMethod(any(), any())).thenReturn(CostingMethod.LAST_PO);
+        ProductRepository products = mock(ProductRepository.class);
+        when(products.findById(any())).thenReturn(Optional.of(productEntity));
+        VariantPricingRepository pricings = mock(VariantPricingRepository.class);
+        when(pricings.findByProductId(any())).thenReturn(variantPricings);
+        this.ledgerRepository = ledger;
+        return new CostDetailReportService(ledger, costs, orders, transfers, adjustments, variants,
+                costing, products, pricings);
     }
 
     @Test
@@ -92,6 +113,52 @@ class CostDetailReportServiceTest {
         assertThat(report.getLines()).hasSize(1);
         assertThat(report.getQtyIn()).isEqualByComparingTo("10");
         assertThat(report.getClosingCost()).isEqualByComparingTo("110");
+    }
+
+    @Test
+    void quietPeriodCarriesForwardTheCostFromBeforeIt() {
+        CostDetailReportService service = service(List.of());
+        when(ledgerRepository
+                .findFirstByOrgIdAndProductIdAndVariantIdIsNullAndCostAfterIsNotNullAndTransactionDateBeforeOrderByTransactionDateDesc(
+                        any(), any(), any()))
+                .thenReturn(Optional.of(row(whA, "PURCHASE_RECEIPT", "10", "100", "0", "100", 1)));
+
+        CostDetailReportDto report = service.report(null, org, product, null, null, null, null);
+
+        assertThat(report.getOpeningCost()).isEqualByComparingTo("100");
+        assertThat(report.getClosingCost()).isEqualByComparingTo("100");
+    }
+
+    @Test
+    void methodComesFromTheBranchSettingEvenWithoutACostRecord() {
+        CostDetailReportDto report = service(List.of()).report(null, org, product, null, null, null, null);
+
+        assertThat(report.getCostingMethod()).isEqualTo("LAST_PO");
+    }
+
+    @Test
+    void tellsTheScreenAboutRecipeItemsAndVariants() {
+        ProductRecipe recipe = ProductRecipe.builder().isActive(true).build();
+        productEntity = Product.builder().recipeLines(List.of(recipe)).build();
+        VariantOption large = VariantOption.builder().id(UUID.randomUUID()).name("Large").build();
+        variantPricings = List.of(VariantPricing.builder().variantOption(large).build());
+
+        CostDetailReportDto report = service(List.of()).report(null, org, product, null, null, null, null);
+
+        assertThat(report.isRecipeItem()).isTrue();
+        assertThat(report.getVariants()).extracting(CostDetailReportDto.Variant::getName).containsExactly("Large");
+    }
+
+    @Test
+    void listsVariantsFromStockHistoryWhenTheProductHasNoVariantPricing() {
+        VariantOption full = VariantOption.builder().id(UUID.randomUUID()).name("Full").build();
+        variantOptions = List.of(full);
+        CostDetailReportService service = service(List.of());
+        when(ledgerRepository.findVariantIds(org, product)).thenReturn(List.of(full.getId()));
+
+        CostDetailReportDto report = service.report(null, org, product, null, null, null, null);
+
+        assertThat(report.getVariants()).extracting(CostDetailReportDto.Variant::getName).containsExactly("Full");
     }
 
     @Test

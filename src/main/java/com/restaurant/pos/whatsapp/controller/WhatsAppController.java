@@ -87,7 +87,8 @@ public class WhatsAppController {
         }
 
         try {
-            boolean sent = whatsAppService.sendOrderBillWithAttachment(orderId, phone, pdfBase64, filename);
+            boolean sent = whatsAppService.sendOrderBillWithAttachment(orderId, phone, pdfBase64, filename,
+                    "true".equalsIgnoreCase(body.get("mergedBill")));
             log.info("[WhatsAppController] sendOrderBill result for order {}: sent={}", orderId, sent);
             Map<String, Object> result = Map.of(
                     "success", sent,

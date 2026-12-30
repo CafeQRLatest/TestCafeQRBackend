@@ -48,6 +48,8 @@ public class ConfigurationDto {
     @Builder.Default
     private boolean userGuideEnabled = false;
     @Builder.Default
+    private boolean billMergeEnabled = false;
+    @Builder.Default
     private boolean payrollEnabled = false;
     @Builder.Default
     private boolean mcpEnabled = false;

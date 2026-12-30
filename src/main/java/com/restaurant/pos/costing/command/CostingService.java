@@ -91,6 +91,7 @@ public class CostingService {
         } else if (PURCHASE_VOID_TYPES.contains(type)) {
             unitCost = resolveReversalCost(referenceId, productId, variantId, PURCHASE_IN_TYPES, inboundUnitCost, current);
             applyPurchaseReversal(cost, method, qty.negate(), unitCost);
+            restorePreviousPurchasePrice(cost, method, orgId, productId, variantId, referenceId, qty.negate());
         } else if (ADJUSTMENT_VOID_TYPES.contains(type)) {
             // Voiding a stock-in adjustment takes its value back out at the cost it came in at.
             unitCost = resolveReversalCost(referenceId, productId, variantId, ADJUSTMENT_TYPES, inboundUnitCost, current);
@@ -140,7 +141,7 @@ public class CostingService {
     private BigDecimal resolveInboundCost(String type, UUID referenceId, UUID productId, UUID variantId,
                                           BigDecimal passed, BigDecimal current) {
         if (SALE_RESTORE_TYPES.contains(type)) {
-            BigDecimal original = findOriginalCost(referenceId, productId, variantId, SALE_OUT_TYPES);
+            BigDecimal original = outstandingSaleCost(referenceId, productId, variantId);
             return original != null ? original : current;
         }
         if (TRANSFER_IN_TYPES.contains(type)) {
@@ -163,13 +164,19 @@ public class CostingService {
         BigDecimal oldCost = nz(cost.getCurrentCostPrice());
         boolean isPurchase = PURCHASE_IN_TYPES.contains(type);
 
+        // Stock coming back from a void is not a new receipt, so it must not replace a newer cost.
+        boolean isReturn = SALE_RESTORE_TYPES.contains(type) || TRANSFER_VOID_TYPES.contains(type)
+                || ADJUSTMENT_VOID_TYPES.contains(type);
+
         BigDecimal newCost;
         switch (method) {
             case LAST_PO -> newCost = (isPurchase || oldCost.signum() == 0) ? inCost : oldCost;
             case STANDARD -> newCost = oldCost.signum() == 0 ? inCost : oldCost;
             default -> {
-                if (oldQty.signum() <= 0 || oldCost.signum() == 0) {
+                if (oldCost.signum() == 0) {
                     newCost = inCost;
+                } else if (oldQty.signum() <= 0) {
+                    newCost = isReturn ? oldCost : inCost;
                 } else {
                     BigDecimal value = oldQty.multiply(oldCost).add(inQty.multiply(inCost));
                     newCost = value.divide(oldQty.add(inQty), COST_SCALE, RoundingMode.HALF_UP);
@@ -191,7 +198,13 @@ public class CostingService {
     /** Cost of the inbound movement being reversed: its ledger cost, else the caller's cost, else the current cost. */
     private BigDecimal resolveReversalCost(UUID referenceId, UUID productId, UUID variantId, Set<String> inboundTypes,
                                            BigDecimal passed, BigDecimal current) {
-        BigDecimal original = findOriginalCost(referenceId, productId, variantId, inboundTypes);
+        // A document can hold the same product on several lines at different costs: reverse the line's
+        // own cost when the ledger has it, else the latest cost recorded for the document.
+        List<BigDecimal> recorded = findOriginalCosts(referenceId, productId, variantId, inboundTypes);
+        if (passed != null && recorded.stream().anyMatch(c -> c.compareTo(scale(passed)) == 0)) {
+            return scale(passed);
+        }
+        BigDecimal original = recorded.isEmpty() ? null : recorded.get(0);
         if (original != null) {
             return original;
         }
@@ -214,11 +227,87 @@ public class CostingService {
         cost.setCumulatedAmt(scale(nz(cost.getCumulatedAmt()).subtract(outQty.multiply(receiptCost))));
     }
 
+    /**
+     * After a purchase void, the last purchase price is the latest receipt still standing. It is also the
+     * product cost under Last Purchase, and under Weighted Average when the void leaves no stock to
+     * average. With no receipt left, the cost is left as it is.
+     */
+    private void restorePreviousPurchasePrice(ProductCost cost, CostingMethod method, UUID orgId, UUID productId,
+                                              UUID variantId, UUID voidedRef, BigDecimal voidedQty) {
+        if (method == CostingMethod.STANDARD) {
+            return;
+        }
+        Set<String> history = new java.util.HashSet<>(PURCHASE_IN_TYPES);
+        history.addAll(PURCHASE_VOID_TYPES);
+        List<StockLedger> rows = stockLedgerRepository
+                .findTop20ByOrgIdAndProductIdAndTransactionTypeInOrderByTransactionDateDesc(orgId, productId, history);
+        if (rows == null) {
+            return;
+        }
+        // Newest first: each void cancels that much of the earlier receipts of the same document.
+        // The void being applied is not in the ledger yet.
+        java.util.Map<UUID, BigDecimal> voided = new java.util.HashMap<>();
+        voided.put(voidedRef, voidedQty);
+        for (StockLedger row : rows) {
+            if (!Objects.equals(row.getVariantId(), variantId) || row.getQuantityChange() == null) {
+                continue;
+            }
+            BigDecimal qty = row.getQuantityChange();
+            if (qty.signum() < 0) {
+                voided.merge(row.getReferenceId(), qty.negate(), BigDecimal::add);
+                continue;
+            }
+            BigDecimal cancelled = voided.getOrDefault(row.getReferenceId(), BigDecimal.ZERO);
+            if (cancelled.compareTo(qty) >= 0) {
+                voided.put(row.getReferenceId(), cancelled.subtract(qty));
+                continue;
+            }
+            BigDecimal price = row.getUnitCost();
+            if (price != null && price.signum() > 0) {
+                cost.setLastPurchasePrice(scale(price));
+                if (method == CostingMethod.LAST_PO || nz(cost.getCurrentQty()).signum() <= 0) {
+                    cost.setCurrentCostPrice(scale(price));
+                }
+                mirrorLastPurchasePrice(productId, variantId, price);
+                return;
+            }
+        }
+    }
+
     // ── helpers ──────────────────────────────────────────────────────────
 
-    private BigDecimal findOriginalCost(UUID referenceId, UUID productId, UUID variantId, Set<String> types) {
+    /**
+     * Average unit cost of what a sale still has out (deductions less earlier restores), so a void
+     * returns the value that left even when the lines were deducted at different costs.
+     */
+    private BigDecimal outstandingSaleCost(UUID referenceId, UUID productId, UUID variantId) {
         if (referenceId == null) {
             return null;
+        }
+        Set<String> types = new java.util.HashSet<>(SALE_OUT_TYPES);
+        types.addAll(SALE_RESTORE_TYPES);
+        BigDecimal qty = BigDecimal.ZERO;
+        BigDecimal value = BigDecimal.ZERO;
+        for (StockLedger row : stockLedgerRepository
+                .findByReferenceIdAndProductIdAndTransactionTypeInOrderByTransactionDateDesc(referenceId, productId, types)) {
+            if (!Objects.equals(row.getVariantId(), variantId) || row.getQuantityChange() == null
+                    || row.getUnitCost() == null || row.getUnitCost().signum() <= 0) {
+                continue;
+            }
+            qty = qty.add(row.getQuantityChange());
+            value = value.add(row.getQuantityChange().multiply(row.getUnitCost()));
+        }
+        return qty.signum() < 0 ? value.divide(qty, COST_SCALE, RoundingMode.HALF_UP) : null;
+    }
+
+    private BigDecimal findOriginalCost(UUID referenceId, UUID productId, UUID variantId, Set<String> types) {
+        return findOriginalCosts(referenceId, productId, variantId, types).stream().findFirst().orElse(null);
+    }
+
+    /** Positive unit costs a document recorded for the item, newest first. */
+    private List<BigDecimal> findOriginalCosts(UUID referenceId, UUID productId, UUID variantId, Set<String> types) {
+        if (referenceId == null) {
+            return List.of();
         }
         List<StockLedger> rows = stockLedgerRepository
                 .findByReferenceIdAndProductIdAndTransactionTypeInOrderByTransactionDateDesc(referenceId, productId, types);
@@ -226,8 +315,7 @@ public class CostingService {
                 .filter(r -> Objects.equals(r.getVariantId(), variantId))
                 .map(StockLedger::getUnitCost)
                 .filter(c -> c != null && c.signum() > 0)
-                .findFirst()
-                .orElse(null);
+                .toList();
     }
 
     /**

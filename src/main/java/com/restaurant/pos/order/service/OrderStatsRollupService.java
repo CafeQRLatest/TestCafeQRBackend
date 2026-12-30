@@ -217,8 +217,8 @@ public class OrderStatsRollupService {
      */
     private static final String RECOMPUTE_SQL =
             "WITH f AS MATERIALIZED ( " +
-            "  SELECT o.id, o.terminal_id, COALESCE(o.total_amount, 0) AS amt, " +
-            "  COALESCE(o.grand_total, 0) AS gt, COALESCE(o.is_credit, false) AS is_credit, " +
+            "  SELECT o.id, o.terminal_id, " + OrderOverviewService.PAYABLE + " AS amt, " +
+            "  " + OrderOverviewService.PAYABLE + " AS gt, COALESCE(o.is_credit, false) AS is_credit, " +
             OrderOverviewService.STATUS_GROUP + " AS sg, " +
             OrderOverviewService.FULFILLMENT_GROUP + " AS ff, " +
             "  ((o.order_date AT TIME ZONE 'UTC') AT TIME ZONE :tz) AS lt " +

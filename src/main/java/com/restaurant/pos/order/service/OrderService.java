@@ -250,6 +250,7 @@ public class OrderService {
                 .orderDiscountValue(order.getOrderDiscountValue())
                 .requestedRoundOff(isCreditOrder ? BigDecimal.ZERO : order.getRoundOffAmount())
                 .roundOffMode(isCreditOrder ? "DISABLED" : order.getRoundOffMode())
+                .roundOffFixed(!isCreditOrder && order.isRoundOffFixed())
                 .orgId(order.getOrgId())
                 .build();
 
@@ -337,6 +338,22 @@ public class OrderService {
      * before recalculating; otherwise 10.50 would be taken off the pre-tax price and the invoice would come out
      * lower than the amount the customer was asked to pay.
      */
+    /**
+     * Adds a merged bill's discount share on top of the order's current discount and returns the new
+     * pre-round-off total. Settling with the same face discount reproduces exactly this total.
+     */
+    BigDecimal applyBillDiscount(Order order, BigDecimal discountShare) {
+        if (discountShare != null && discountShare.signum() > 0) {
+            BigDecimal current = order.getTotalDiscountAmount() != null ? order.getTotalDiscountAmount()
+                    : BigDecimal.ZERO;
+            applyRequestedFaceDiscount(order, current.add(discountShare));
+        }
+        order.setRoundOffAmount(BigDecimal.ZERO);
+        order.setRoundOffFixed(true);
+        recalculateOrderTotals(order);
+        return preRoundOffTotal(order);
+    }
+
     private void applyRequestedFaceDiscount(Order order, BigDecimal requestedFaceTotal) {
         String storedType = order.getOrderDiscountType();
         BigDecimal storedValue = order.getOrderDiscountValue();
@@ -2728,9 +2745,12 @@ public class OrderService {
         oldOrder.setTableNumber(null);
         orderRepository.saveAndFlush(oldOrder);
 
-        // Reverse stock of old order if it was settled/completed
-        if (oldWasSettledSale) {
+        // Reverse the stock the old order holds. A sale can have deducted stock before it was settled
+        // (QR / kitchen orders); the revision deducts its own lines again below.
+        if (oldWasSettledSale || (isSaleOrder(oldOrder)
+                && (Boolean.TRUE.equals(oldOrder.getIsStockDeducted()) || hasStockDeductionLedger(id)))) {
             restoreStockForSale(oldOrder);
+            oldOrder.setIsStockDeducted(false);
         } else if (oldWasCompletedPurchase) {
             reverseStockIntakeForPurchase(oldOrder);
         }
@@ -2823,6 +2843,7 @@ public class OrderService {
         newOrder.setTerminalId(oldOrder.getTerminalId());
         newOrder.setOrderSource(oldOrder.getOrderSource());
         newOrder.setOriginalOrderId(oldOrder.getId());
+        newOrder.setBillGroupId(oldOrder.getBillGroupId());
         newOrder.setRevisionNumber((oldOrder.getRevisionNumber() != null ? oldOrder.getRevisionNumber() : 0) + 1);
         newOrder.setDailyBillNo(originalDailyBillNo);
         newOrder.setInvoiceNo(originalInvoiceNo);
@@ -3359,6 +3380,8 @@ public class OrderService {
             order.setRoundOffMode(safeRequest.getRoundOffMode());
         }
 
+        order.setRoundOffFixed(safeRequest.isRoundOffFixed());
+
         recalculateOrderTotals(order);
 
         // Attach or update customer from settle request (e.g. kitchen/table orders settled from payment popup)
@@ -3497,7 +3520,7 @@ public class OrderService {
         enqueueCloudPrintJobs(hydrated);
 
         try {
-            if (hydrated.getOrderType() == OrderType.SALE) {
+            if (hydrated.getOrderType() == OrderType.SALE && !safeRequest.isSuppressNotifications()) {
                 pushNotificationService.sendOrderSettledPush(hydrated);
             }
         } catch (Exception ex) {
@@ -3508,7 +3531,7 @@ public class OrderService {
             boolean deferWhatsApp = Boolean.TRUE.equals(safeRequest.getDeferWhatsAppDispatch());
             if (whatsAppService != null && deferWhatsApp) {
                 whatsAppService.reserveForClientDispatch(hydrated.getId());
-            } else if (whatsAppService != null) {
+            } else if (whatsAppService != null && !safeRequest.isSuppressNotifications()) {
                 whatsAppService.sendOrderSettledBillAsync(hydrated);
             }
         } catch (Exception ex) {
@@ -3613,7 +3636,7 @@ public class OrderService {
             boolean deferWhatsApp = Boolean.TRUE.equals(safeRequest.getDeferWhatsAppDispatch());
             if (whatsAppService != null && deferWhatsApp) {
                 whatsAppService.reserveForClientDispatch(hydrated.getId());
-            } else if (whatsAppService != null) {
+            } else if (whatsAppService != null && !safeRequest.isSuppressNotifications()) {
                 whatsAppService.sendOrderSettledBillAsync(hydrated);
             }
         } catch (Exception ex) {
@@ -4635,7 +4658,7 @@ public class OrderService {
     }
 
     /** True when the order carries Credit Settlements receipts (e.g. a settled credit order that was edited). */
-    private boolean hasCarriedSettlements(Order order) {
+    boolean hasCarriedSettlements(Order order) {
         return order != null && order.getId() != null
                 && paymentAllocationRepository.findByOrderIdAndIsactive(order.getId(), "Y").stream()
                         .anyMatch(this::isActiveSettlementAllocation);
@@ -5107,7 +5130,7 @@ public class OrderService {
         }
     }
 
-    void restoreStockForSale(Order order) {
+    public void restoreStockForSale(Order order) {
         UUID clientId = order.getClientId() != null
                 ? order.getClientId()
                 : TenantContext.getCurrentTenant();
@@ -5122,32 +5145,35 @@ public class OrderService {
         }
 
         if (ledgers != null && !ledgers.isEmpty()) {
-            boolean alreadyRestored = ledgers.stream()
-                    .anyMatch(l -> "SALE_VOID_RESTORE".equalsIgnoreCase(l.getTransactionType()));
-            if (alreadyRestored) {
-                log.info("Stock for order {} already restored in ledger — skipping duplicate restoration", order.getId());
-                return;
+            // Return only what is still out: deductions minus earlier restores, per warehouse and item.
+            // An order can be deducted again after a restore, so "was restored once" is not enough.
+            Map<List<Object>, BigDecimal> outstanding = new java.util.LinkedHashMap<>();
+            Map<List<Object>, com.restaurant.pos.inventory.domain.StockLedger> deductions = new HashMap<>();
+            for (com.restaurant.pos.inventory.domain.StockLedger entry : ledgers) {
+                boolean deduction = "SALE_DEDUCTION".equalsIgnoreCase(entry.getTransactionType());
+                if (entry.getQuantityChange() == null
+                        || (!deduction && !"SALE_VOID_RESTORE".equalsIgnoreCase(entry.getTransactionType()))) {
+                    continue;
+                }
+                List<Object> item = java.util.Arrays.asList(
+                        entry.getWarehouseId(), entry.getProductId(), entry.getVariantId());
+                outstanding.merge(item, entry.getQuantityChange().negate(), BigDecimal::add);
+                if (deduction) {
+                    deductions.putIfAbsent(item, entry);
+                }
             }
 
-            List<com.restaurant.pos.inventory.domain.StockLedger> deductions = ledgers.stream()
-                    .filter(l -> "SALE_DEDUCTION".equalsIgnoreCase(l.getTransactionType()))
-                    .toList();
-
-            if (!deductions.isEmpty()) {
-                log.info("Restoring stock for order {} directly from {} stock ledger deduction entries",
-                        order.getId(), deductions.size());
-                for (com.restaurant.pos.inventory.domain.StockLedger deduction : deductions) {
-                    BigDecimal returnQty = deduction.getQuantityChange() != null
-                            ? deduction.getQuantityChange().abs()
-                            : BigDecimal.ZERO;
-                    if (returnQty.signum() <= 0) continue;
+            if (!outstanding.isEmpty()) {
+                outstanding.forEach((item, returnQty) -> {
+                    com.restaurant.pos.inventory.domain.StockLedger deduction = deductions.get(item);
+                    if (deduction == null || returnQty.signum() <= 0) return;
 
                     UUID effectiveOrg = deduction.getOrgId() != null ? deduction.getOrgId() : orgId;
                     UUID effectiveClient = deduction.getClientId() != null ? deduction.getClientId() : clientId;
 
                     restoreStock(deduction.getWarehouseId(), deduction.getProductId(), deduction.getVariantId(),
                             returnQty, order, effectiveOrg, effectiveClient);
-                }
+                });
                 return;
             }
         }

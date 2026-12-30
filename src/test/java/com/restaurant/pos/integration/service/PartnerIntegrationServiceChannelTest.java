@@ -48,6 +48,8 @@ class PartnerIntegrationServiceChannelTest {
     private DocumentSequenceService sequenceService;
     @Mock
     private SystemConfigurationService systemConfigurationService;
+    @Mock
+    private com.restaurant.pos.order.service.OrderService orderService;
 
     @InjectMocks
     private PartnerIntegrationService service;
@@ -96,6 +98,19 @@ class PartnerIntegrationServiceChannelTest {
     void orderWithProductHiddenOnlyOnQrIsAccepted() {
         product.setHiddenChannelSet(Set.of(ProductChannel.QR_SCAN));
         assertThat(service.ingestPartnerOrder(orderFor(product))).isNotNull();
+    }
+
+    @Test
+    void cancellingADeductedPartnerOrderReturnsItsStock() {
+        Order order = new Order();
+        order.setIsStockDeducted(true);
+        when(orderRepository.findByOrgIdAndReference(storeId, "P-1")).thenReturn(Optional.of(order));
+
+        service.cancelPartnerOrder(com.restaurant.pos.integration.dto.PartnerOrderCancelDto.builder()
+                .storeId(storeId).partnerOrderId("P-1").cancelReason("x").build());
+
+        verify(orderService).restoreStockForSale(order);
+        assertThat(order.getIsStockDeducted()).isFalse();
     }
 
     @Test

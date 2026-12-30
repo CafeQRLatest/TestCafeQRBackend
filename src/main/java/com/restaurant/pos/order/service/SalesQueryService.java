@@ -86,8 +86,8 @@ public class SalesQueryService {
         int page = query.getEffectivePage();
         int size = query.getEffectiveSize();
 
-        long totalElements = fetchCount(whereClause, params);
-        List<OrderSummaryDto> ordersContent = fetchOrdersList(whereClause, params, page, size);
+        long totalElements = fetchCount(whereClause, params, query.isGroupBills());
+        List<OrderSummaryDto> ordersContent = fetchOrdersList(whereClause, params, page, size, query.isGroupBills());
         int totalPages = totalElements == 0 ? 0 : Math.toIntExact(1 + (totalElements - 1) / size);
 
         boolean hasNext = page < totalPages - 1;
@@ -269,13 +269,22 @@ public class SalesQueryService {
         });
     }
 
-    private long fetchCount(String whereClause, MapSqlParameterSource params) {
-        String countSql = "SELECT COUNT(o.id) FROM orders o " + whereClause;
+    private long fetchCount(String whereClause, MapSqlParameterSource params, boolean groupBills) {
+        // A merged bill is one row, however many of its orders match.
+        String counted = groupBills ? "COUNT(DISTINCT COALESCE(o.bill_group_id, o.id))" : "COUNT(o.id)";
+        String countSql = "SELECT " + counted + " FROM orders o " + whereClause;
         Long count = jdbcTemplate.queryForObject(countSql, params, Long.class);
         return count == null ? 0L : count;
     }
 
-    private List<OrderSummaryDto> fetchOrdersList(String whereClause, MapSqlParameterSource params, int page, int size) {
+    private List<OrderSummaryDto> fetchOrdersList(String whereClause, MapSqlParameterSource params, int page, int size,
+                                                  boolean groupBills) {
+        // One row per merged bill: its newest order that matches the filters, a cancelled one only if all are.
+        // Only screens that can show a merged row ask for this; every other caller still lists each order.
+        String billFilter = groupBills
+                ? "AND o.id IN (SELECT DISTINCT ON (COALESCE(o.bill_group_id, o.id)) o.id FROM orders o " + whereClause
+                        + "  ORDER BY COALESCE(o.bill_group_id, o.id), (o.order_status = 'CANCELLED'), o.order_date DESC, o.id DESC) "
+                : "";
         String listSql = "SELECT o.id, o.order_no, o.order_type, o.order_status, o.payment_status, o.fulfillment_type, " +
                 "o.table_id, o.table_number, o.customer_id, " +
                 "COALESCE(c.name, cc.name) AS customer_name, COALESCE(c.phone, cc.phone) AS customer_phone, " +
@@ -285,11 +294,12 @@ public class SalesQueryService {
                 "(SELECT i.invoice_no FROM invoices i WHERE i.order_id = o.id LIMIT 1) AS invoice_no, " +
                 "(SELECT i.daily_bill_no FROM invoices i WHERE i.order_id = o.id LIMIT 1) AS daily_bill_no, " +
                 "(SELECT p.reference_no FROM payments p WHERE p.order_id = o.id ORDER BY p.created_at DESC LIMIT 1) AS payment_no, " +
-                "o.description, o.description AS remarks, o.warehouse_id, o.vendor_id " +
+                "o.description, o.description AS remarks, o.warehouse_id, o.vendor_id, o.bill_group_id " +
                 "FROM orders o " +
                 "LEFT JOIN customers c ON c.id = o.customer_id " +
                 "LEFT JOIN credit_customers cc ON cc.id = o.credit_customer_id " +
                 whereClause +
+                billFilter +
                 "ORDER BY o.order_date DESC, o.id DESC " + // Secondary key provides deterministic ordering when multiple orders share the same order_date
                 "LIMIT :limit OFFSET :offset";
 
@@ -348,6 +358,7 @@ public class SalesQueryService {
                     .remarks(rs.getString("remarks") != null ? rs.getString("remarks") : rs.getString("description"))
                     .warehouseId(getUUID(rs, "warehouse_id"))
                     .vendorId(getUUID(rs, "vendor_id"))
+                    .billGroupId(groupBills ? getUUID(rs, "bill_group_id") : null)
                     .lines(new ArrayList<>())
                     .build();
         });
@@ -398,7 +409,41 @@ public class SalesQueryService {
             });
         }
 
+        applyBillFields(orders);
         return orders;
+    }
+
+    /** Fills the merged-bill fields from all current orders of each bill, matching the filters or not. */
+    private void applyBillFields(List<OrderSummaryDto> orders) {
+        List<UUID> billIds = orders.stream().map(OrderSummaryDto::getBillGroupId)
+                .filter(Objects::nonNull).distinct().toList();
+        if (billIds.isEmpty()) {
+            return;
+        }
+        String sql = "SELECT m.bill_group_id, b.bill_no, COUNT(*) AS order_count, " +
+                "COALESCE(SUM(m.grand_total) FILTER (WHERE m.order_status <> 'CANCELLED'), 0) AS bill_total, " +
+                "STRING_AGG(m.table_number, ' + ' ORDER BY m.created_at, m.id) AS table_label, " +
+                "STRING_AGG(m.order_no, ', ' ORDER BY m.order_no) AS order_nos, " +
+                "BOOL_OR(m.order_status = 'CANCELLED') AS has_cancelled, " +
+                "COALESCE(SUM((SELECT COUNT(*) FROM order_lines ol WHERE ol.order_id = m.id AND ol.isactive = 'Y')) " +
+                "  FILTER (WHERE m.order_status <> 'CANCELLED'), 0) AS item_count " +
+                "FROM orders m JOIN bill_groups b ON b.id = m.bill_group_id " +
+                "WHERE m.bill_group_id IN (:billIds) AND m.isactive = 'Y' AND m.order_status <> 'VOID' " +
+                "  AND m.order_no NOT LIKE '%\\_VOID\\_%' ESCAPE '\\' " +
+                "GROUP BY m.bill_group_id, b.bill_no";
+        for (Map<String, Object> row : jdbcTemplate.queryForList(sql, new MapSqlParameterSource("billIds", billIds))) {
+            orders.stream()
+                    .filter(order -> row.get("bill_group_id").equals(order.getBillGroupId()))
+                    .forEach(order -> {
+                        order.setBillNo((String) row.get("bill_no"));
+                        order.setBillOrderCount(((Number) row.get("order_count")).intValue());
+                        order.setBillTotal((BigDecimal) row.get("bill_total"));
+                        order.setBillTableLabel((String) row.get("table_label"));
+                        order.setBillOrderNos((String) row.get("order_nos"));
+                        order.setBillItemCount(((Number) row.get("item_count")).intValue());
+                        order.setBillHasCancelled((Boolean) row.get("has_cancelled"));
+                    });
+        }
     }
 
     private UUID getUUID(java.sql.ResultSet rs, String columnLabel) throws java.sql.SQLException {

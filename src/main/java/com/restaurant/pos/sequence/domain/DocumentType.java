@@ -22,5 +22,6 @@ public enum DocumentType {
     STOCK_ADJUSTMENT,
     STOCK_TRANSFER,
     PRODUCTION_ORDER,
-    JOURNAL_ENTRY
+    JOURNAL_ENTRY,
+    MERGED_BILL
 }

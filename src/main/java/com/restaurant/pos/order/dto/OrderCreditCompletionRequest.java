@@ -17,4 +17,8 @@ public class OrderCreditCompletionRequest {
     private Boolean confirmStockWarning = false;
     private String pdfBase64;
     private Boolean deferWhatsAppDispatch = false;
+
+    /** Set by the server only (merged bill). */
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private boolean suppressNotifications;
 }

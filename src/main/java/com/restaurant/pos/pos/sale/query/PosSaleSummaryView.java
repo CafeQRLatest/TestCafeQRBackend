@@ -41,4 +41,12 @@ public interface PosSaleSummaryView {
     LocalDateTime getCreatedAt();
     LocalDateTime getUpdatedAt();
     String getCreatedBy();
+
+    /** Merged bill fields; null for an order paid on its own, and in the live-orders query. */
+    UUID getBillGroupId();
+    String getBillNo();
+    Integer getBillOrderCount();
+    BigDecimal getBillTotal();
+    String getBillTableLabel();
+    Boolean getBillHasCancelled();
 }

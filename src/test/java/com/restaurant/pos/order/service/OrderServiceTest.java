@@ -64,6 +64,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class OrderServiceTest {
@@ -78,12 +79,17 @@ class OrderServiceTest {
         private CreditCustomerRepository creditCustomerRepository;
         private SystemConfigurationService configurationService;
         private OrderService orderService;
+        private InventoryService inventoryService;
+        private com.restaurant.pos.inventory.repository.StockLedgerRepository stockLedgerRepository;
         private RestaurantTableRepository tableRepository;
         private OrderTableService orderTableService;
         private com.restaurant.pos.loyalty.command.LoyaltyCommandService loyaltyCommandService;
 
         private UUID clientId;
         private UUID orgId;
+
+        private com.restaurant.pos.push.service.PushNotificationService pushNotificationService;
+        private com.restaurant.pos.whatsapp.service.WhatsAppService whatsAppService;
 
         @BeforeEach
         void setUp() {
@@ -120,6 +126,12 @@ class OrderServiceTest {
                                 com.restaurant.pos.common.context.TimezoneResolver.class);
                 when(timezoneResolver.resolveTimezone(any(), any())).thenReturn(java.time.ZoneId.of("UTC"));
 
+                pushNotificationService = mock(com.restaurant.pos.push.service.PushNotificationService.class);
+                whatsAppService = mock(com.restaurant.pos.whatsapp.service.WhatsAppService.class);
+
+                inventoryService = mock(InventoryService.class);
+                stockLedgerRepository = mock(com.restaurant.pos.inventory.repository.StockLedgerRepository.class);
+
                 orderService = new OrderService(
                                 orderRepository,
                                 invoiceRepository,
@@ -127,8 +139,8 @@ class OrderServiceTest {
                                 mock(PaymentSplitRepository.class),
                                 allocationRepository,
                                 accountingPostingService,
-                                mock(InventoryService.class),
-                                mock(com.restaurant.pos.inventory.repository.StockLedgerRepository.class),
+                                inventoryService,
+                                stockLedgerRepository,
                                 tableRepository,
                                 sequenceService,
                                 mock(OfflineSequenceLeaseService.class),
@@ -141,7 +153,7 @@ class OrderServiceTest {
                                 new ObjectMapper(),
                                 new com.restaurant.pos.common.service.BranchContextService(),
                                 mock(com.restaurant.pos.auth.repository.UserRepository.class),
-                                mock(com.restaurant.pos.push.service.PushNotificationService.class),
+                                pushNotificationService,
                                 timezoneResolver,
                                 mock(CurrencyRepository.class),
                                 new com.restaurant.pos.common.service.CurrencyScaleService(mock(CurrencyRepository.class)),
@@ -150,6 +162,7 @@ class OrderServiceTest {
                                 mock(org.springframework.context.ApplicationContext.class),
                                 mock(org.springframework.context.ApplicationEventPublisher.class),
                                 orderTableService);
+                org.springframework.test.util.ReflectionTestUtils.setField(orderService, "whatsAppService", whatsAppService);
 
                 clientId = UUID.randomUUID();
                 orgId = UUID.randomUUID();
@@ -465,6 +478,57 @@ class OrderServiceTest {
                                 "Invoice amount corrected after discount/roundoff");
                 verify(accountingPostingService, never()).reverseInvoice(eq(invoice),
                                 eq("Invoice amount corrected after discount/roundoff"));
+        }
+
+        @Test
+        void suppressedSettleSendsNoPushOrWhatsApp() {
+                UUID orderId = UUID.randomUUID();
+                UUID invoiceId = UUID.randomUUID();
+
+                Order order = Order.builder()
+                                .id(orderId)
+                                .orderNo("SO-1")
+                                .orderType(OrderType.SALE)
+                                .orderStatus("BILLED")
+                                .paymentStatus("PENDING")
+                                .grandTotal(new BigDecimal("118.00"))
+                                .totalTaxAmount(new BigDecimal("18.00"))
+                                .build();
+                order.setClientId(clientId);
+                order.setOrgId(orgId);
+
+                Invoice invoice = Invoice.builder()
+                                .id(invoiceId)
+                                .orderId(orderId)
+                                .invoiceNo("INV-1")
+                                .status("UNPAID")
+                                .docStatus("COMPLETED")
+                                .isPaid(false)
+                                .totalAmount(new BigDecimal("118.00"))
+                                .amountDue(new BigDecimal("118.00"))
+                                .build();
+                invoice.setClientId(clientId);
+                invoice.setOrgId(orgId);
+
+                when(orderRepository.findByIdAndClientIdAndOrgId(orderId, clientId, orgId))
+                                .thenReturn(Optional.of(order));
+                when(orderRepository.save(any(Order.class))).thenAnswer(invocation -> invocation.getArgument(0));
+                when(invoiceRepository.findByOrderId(orderId)).thenReturn(List.of(invoice));
+                when(invoiceRepository.save(any(Invoice.class))).thenAnswer(invocation -> invocation.getArgument(0));
+                when(sequenceService.generateNextSequence(DocumentType.INBOUND_PAYMENT)).thenReturn("PAY-1");
+                when(paymentRepository.save(any(Payment.class))).thenAnswer(invocation -> invocation.getArgument(0));
+                when(customerRepository.findByClientIdAndOrderLink(eq(clientId), any(), any())).thenReturn(List.of());
+
+                OrderSettleRequest request = new OrderSettleRequest();
+                request.setPaymentMethod("CASH");
+                request.setDiscountAmount(new BigDecimal("50.00"));
+                request.setAmountPaid(new BigDecimal("68.00"));
+                request.setSuppressNotifications(true);
+
+                Order settled = orderService.settleOrder(orderId, request);
+
+                assertThat(settled.getOrderStatus()).isEqualTo("COMPLETED");
+                verifyNoInteractions(pushNotificationService, whatsAppService);
         }
 
         private Order settleOrderWithLines(List<com.restaurant.pos.order.domain.OrderLine> lines,
@@ -1491,6 +1555,24 @@ class OrderServiceTest {
         }
 
         @Test
+        void revisionKeepsBillGroupId() {
+                UUID orderId = UUID.randomUUID();
+                UUID tableId = UUID.randomUUID();
+                UUID productId = UUID.randomUUID();
+                Order original = editableOrderWithTable(orderId, tableId, productId);
+                UUID billGroupId = UUID.randomUUID();
+                original.setBillGroupId(billGroupId);
+                when(tableRepository.findByIdAndClientIdAndOrgId(tableId, clientId, orgId))
+                                .thenReturn(Optional.of(com.restaurant.pos.table.domain.RestaurantTable.builder()
+                                                .id(tableId).tableNumber("T1").status("OCCUPIED").build()));
+
+                Order revised = orderService.updateOrder(orderId,
+                                revisionUpdates(tableId, productId, "KITCHEN", "PENDING"));
+
+                assertThat(revised.getBillGroupId()).isEqualTo(billGroupId);
+        }
+
+        @Test
         void editingOrder_transfersTableLinksToRevisionBeforeTableStatusIsApplied() {
                 UUID orderId = UUID.randomUUID();
                 UUID tableId = UUID.randomUUID();
@@ -1529,6 +1611,79 @@ class OrderServiceTest {
                 inOrder.verify(orderTableService).transferLinks(orderId, revised);
                 inOrder.verify(orderTableService).releaseAll(revised);
                 verify(orderTableService, never()).replacePrimary(any(), any());
+        }
+
+        @Test
+        void editingUnsettledOrder_returnsDeductedStockBeforeDeductingTheRevision() {
+                UUID orderId = UUID.randomUUID();
+                UUID tableId = UUID.randomUUID();
+                UUID productId = UUID.randomUUID();
+                UUID warehouseId = UUID.randomUUID();
+                Order original = editableOrderWithTable(orderId, tableId, productId);
+                original.setWarehouseId(warehouseId);
+                original.setIsStockDeducted(true);
+                when(stockLedgerRepository.findByReferenceId(orderId)).thenReturn(List.of(
+                                com.restaurant.pos.inventory.domain.StockLedger.builder()
+                                                .referenceId(orderId)
+                                                .warehouseId(warehouseId)
+                                                .productId(productId)
+                                                .transactionType("SALE_DEDUCTION")
+                                                .quantityChange(BigDecimal.ONE.negate())
+                                                .build()));
+
+                Order revised = orderService.updateOrder(orderId,
+                                revisionUpdates(tableId, productId, "KITCHEN", "PENDING"));
+
+                org.mockito.InOrder inOrder = org.mockito.Mockito.inOrder(inventoryService);
+                inOrder.verify(inventoryService).updateStock(warehouseId, productId, null, BigDecimal.ONE,
+                                "SALE_VOID_RESTORE", orderId, BigDecimal.ZERO, orgId, clientId);
+                inOrder.verify(inventoryService).updateStock(warehouseId, productId, null, BigDecimal.valueOf(-2),
+                                "SALE_DEDUCTION", revised.getId(), BigDecimal.ZERO, orgId, clientId);
+                assertThat(original.getIsStockDeducted()).isFalse();
+        }
+
+        @Test
+        void restoringStock_returnsOnlyWhatIsStillOutstanding() {
+                UUID orderId = UUID.randomUUID();
+                UUID productId = UUID.randomUUID();
+                UUID warehouseId = UUID.randomUUID();
+                Order order = Order.builder().id(orderId).orderType(OrderType.SALE).build();
+                order.setClientId(clientId);
+                order.setOrgId(orgId);
+                when(stockLedgerRepository.findByReferenceId(orderId)).thenReturn(List.of(
+                                saleLedger(orderId, warehouseId, productId, "SALE_DEDUCTION", "-2"),
+                                saleLedger(orderId, warehouseId, productId, "SALE_VOID_RESTORE", "2"),
+                                saleLedger(orderId, warehouseId, productId, "SALE_DEDUCTION", "-3")));
+
+                orderService.restoreStockForSale(order);
+
+                verify(inventoryService).updateStock(warehouseId, productId, null, new BigDecimal("3"),
+                                "SALE_VOID_RESTORE", orderId, BigDecimal.ZERO, orgId, clientId);
+        }
+
+        private com.restaurant.pos.inventory.domain.StockLedger saleLedger(UUID orderId, UUID warehouseId,
+                        UUID productId, String type, String qty) {
+                return com.restaurant.pos.inventory.domain.StockLedger.builder()
+                                .referenceId(orderId)
+                                .warehouseId(warehouseId)
+                                .productId(productId)
+                                .transactionType(type)
+                                .quantityChange(new BigDecimal(qty))
+                                .build();
+        }
+
+        @Test
+        void editingOrderWithoutDeductedStock_restoresNothing() {
+                UUID orderId = UUID.randomUUID();
+                UUID tableId = UUID.randomUUID();
+                UUID productId = UUID.randomUUID();
+                Order original = editableOrderWithTable(orderId, tableId, productId);
+                original.setWarehouseId(UUID.randomUUID());
+
+                orderService.updateOrder(orderId, revisionUpdates(tableId, productId, "KITCHEN", "PENDING"));
+
+                verify(inventoryService, never()).updateStock(any(), any(), any(), any(), eq("SALE_VOID_RESTORE"),
+                                any(), any(), any(), any());
         }
 
         @Test

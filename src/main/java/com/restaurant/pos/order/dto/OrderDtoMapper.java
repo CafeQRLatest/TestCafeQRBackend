@@ -225,6 +225,8 @@ public class OrderDtoMapper {
                 .syncOrigin(order.getSyncOrigin())
                 .tableId(order.getTableId())
                 .tableNumber(order.getTableNumber())
+                .billGroupId(order.getBillGroupId())
+                .billNo(order.getBillNo())
                 .tableLabel(buildTableLabel(order.getTableNumber(), order.getLinkedTables()))
                 .linkedTables(order.getLinkedTables() != null ? order.getLinkedTables() : List.of())
                 .warehouseId(order.getWarehouseId())

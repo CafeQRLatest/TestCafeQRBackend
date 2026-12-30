@@ -1,5 +1,6 @@
 package com.restaurant.pos.order.service;
 
+import com.restaurant.pos.accounting.domain.PaymentAllocation;
 import com.restaurant.pos.common.service.CurrencyScaleService;
 import com.restaurant.pos.common.tenant.TenantContext;
 import com.restaurant.pos.common.util.SecurityUtils;
@@ -52,6 +53,7 @@ public class ReportService {
     private final InvoiceRepository invoiceRepository;
     private final PaymentRepository paymentRepository;
     private final PaymentSplitRepository paymentSplitRepository;
+    private final com.restaurant.pos.accounting.repository.PaymentAllocationRepository paymentAllocationRepository;
     private final CustomerRepository customerRepository;
     private final AccountingPostingService accountingPostingService;
     private final AccountingService accountingService;
@@ -321,36 +323,27 @@ public class ReportService {
         return getPaymentBreakdown(orders);
     }
 
-    public List<PaymentBreakdownDto> getPaymentBreakdown(List<Order> orders) {
+    /**
+     * Same rules as the Business Overview ({@link OrderOverviewService#paymentRowsCte}): only the money
+     * applied to each order counts; split tenders are scaled when only part of a payment belongs to the
+     * order; MIXED without splits is halved CASH / ONLINE; whatever is still unpaid is shown as CREDIT
+     * (credit sale) or UNASSIGNED.
+     */
+    public List<PaymentBreakdownDto> getPaymentBreakdown(List<Order> allOrders) {
+        // Old revision copies can still be marked COMPLETED; the Overview leaves them out by number.
+        List<Order> orders = allOrders.stream()
+                .filter(o -> o.getOrderNo() == null || !o.getOrderNo().contains("_VOID_"))
+                .toList();
         int dp = orders.isEmpty()
                 ? CurrencyScaleService.FALLBACK_DECIMAL_PLACES
                 : currencyScale.decimalPlaces(orders.get(0).getClientId(), orders.get(0).getOrgId());
         BigDecimal totalRevenue = BigDecimal.ZERO;
         Map<String, BigDecimal[]> payMethodMap = new LinkedHashMap<>();
-        Map<UUID, List<Payment>> paymentsByOrder = new LinkedHashMap<>();
-        List<Payment> activePayments = new ArrayList<>();
 
-        List<UUID> orderIds = orders.stream()
-                .map(Order::getId)
-                .filter(Objects::nonNull)
-                .collect(Collectors.toList());
-
-        if (!orderIds.isEmpty()) {
-            paymentRepository.findByOrderIdIn(orderIds).forEach(pay -> {
-                if (pay.getOrderId() != null && isActivePayment(pay)) {
-                    paymentsByOrder.computeIfAbsent(pay.getOrderId(), k -> new ArrayList<>()).add(pay);
-                    activePayments.add(pay);
-                }
-            });
-        }
-
-        for (Order o : orders) {
-            totalRevenue = totalRevenue.add(safe(o.getGrandTotal()));
-        }
-
-        Set<UUID> paymentIds = activePayments.stream()
-                .map(Payment::getId)
-                .filter(Objects::nonNull)
+        Map<UUID, List<AppliedPayment>> appliedByOrder = appliedPayments(orders);
+        Set<UUID> paymentIds = appliedByOrder.values().stream()
+                .flatMap(List::stream)
+                .map(applied -> applied.payment().getId())
                 .collect(Collectors.toCollection(LinkedHashSet::new));
         Map<UUID, List<PaymentSplit>> splitsByPaymentId = paymentIds.isEmpty()
                 ? Map.of()
@@ -358,30 +351,16 @@ public class ReportService {
                         .collect(Collectors.groupingBy(PaymentSplit::getPaymentId, LinkedHashMap::new, Collectors.toList()));
 
         for (Order o : orders) {
-            List<Payment> payments = paymentsByOrder.getOrDefault(o.getId(), List.of());
-            if (payments.isEmpty()) {
-                String fallbackMethod = Boolean.TRUE.equals(o.getIsCredit()) ? "CREDIT" : "UNASSIGNED";
-                addPaymentBreakdownBucket(payMethodMap, fallbackMethod, safe(o.getGrandTotal()));
-            } else {
-                for (Payment p : payments) {
-                    List<PaymentSplit> splits = splitsByPaymentId.getOrDefault(p.getId(), List.of());
-                    if (splits.isEmpty()) {
-                        String method = normalizeReportPaymentMethod(p.getPaymentMethod());
-                        if ("MIXED".equalsIgnoreCase(method)) {
-                            BigDecimal half = safe(p.getAmountPaid()).divide(BigDecimal.valueOf(2), dp, RoundingMode.HALF_UP);
-                            BigDecimal remaining = safe(p.getAmountPaid()).subtract(half);
-                            addPaymentBreakdownBucket(payMethodMap, "CASH", half);
-                            addPaymentBreakdownBucket(payMethodMap, "ONLINE", remaining);
-                        } else {
-                            addPaymentBreakdownBucket(payMethodMap, method, safe(p.getAmountPaid()));
-                        }
-                    } else {
-                        for (PaymentSplit split : splits) {
-                            addPaymentBreakdownBucket(payMethodMap, normalizeReportPaymentMethod(split.getPaymentMethod()), safe(split.getAmount()));
-                        }
-                    }
-                }
+            BigDecimal payable = o.getGrandTotal() != null ? o.getGrandTotal() : safe(o.getTotalAmount());
+            totalRevenue = totalRevenue.add(payable);
+            BigDecimal paid = BigDecimal.ZERO;
+            for (AppliedPayment applied : appliedByOrder.getOrDefault(o.getId(), List.of())) {
+                paid = paid.add(applied.amount());
+                addAppliedPayment(payMethodMap, applied,
+                        splitsByPaymentId.getOrDefault(applied.payment().getId(), List.of()), dp);
             }
+            addPaymentBreakdownBucket(payMethodMap,
+                    Boolean.TRUE.equals(o.getIsCredit()) ? "CREDIT" : "UNASSIGNED", payable.subtract(paid));
         }
 
         BigDecimal finalTotal = totalRevenue;
@@ -708,7 +687,9 @@ public class ReportService {
         BigDecimal purchasesTotal = purchaseOrderQueryService.getConfirmedPurchasesTotal(from, to, resolvedOrgId);
 
         // Payment breakdown collected
+        // Unpaid balances appear in the breakdown as CREDIT; they are not money collected.
         BigDecimal paymentCollected = getPaymentBreakdown(orders).stream()
+                .filter(bucket -> !"CREDIT".equals(bucket.getPaymentMethod()))
                 .map(PaymentBreakdownDto::getTotalAmount)
                 .filter(Objects::nonNull)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
@@ -1394,6 +1375,76 @@ public class ReportService {
         return payment != null
                 && !"N".equalsIgnoreCase(payment.getIsactive())
                 && !isVoidStatus(payment.getDocStatus());
+    }
+
+    /** Money from one payment that was applied to one order. */
+    private record AppliedPayment(Payment payment, BigDecimal amount) {}
+
+    /**
+     * Allocations are authoritative: a credit settlement receipt has no order of its own, or pays several.
+     * Payments that were never allocated count against their own order.
+     */
+    private Map<UUID, List<AppliedPayment>> appliedPayments(List<Order> orders) {
+        List<UUID> orderIds = orders.stream().map(Order::getId).filter(Objects::nonNull).toList();
+        Map<UUID, List<AppliedPayment>> applied = new HashMap<>();
+        if (orderIds.isEmpty()) {
+            return applied;
+        }
+
+        List<PaymentAllocation> allocations = paymentAllocationRepository.findByOrderIdIn(orderIds).stream()
+                .filter(a -> !"N".equalsIgnoreCase(a.getIsactive()) && !isVoidStatus(a.getStatus()))
+                .toList();
+        Map<UUID, Payment> receipts = new HashMap<>();
+        if (!allocations.isEmpty()) {
+            paymentRepository.findAllById(allocations.stream().map(PaymentAllocation::getPaymentId).distinct().toList())
+                    .forEach(p -> receipts.put(p.getId(), p));
+        }
+        for (PaymentAllocation allocation : allocations) {
+            Payment payment = receipts.get(allocation.getPaymentId());
+            if (isActivePayment(payment)) {
+                applied.computeIfAbsent(allocation.getOrderId(), k -> new ArrayList<>())
+                        .add(new AppliedPayment(payment, safe(allocation.getAllocatedAmount())));
+            }
+        }
+
+        List<Payment> own = paymentRepository.findByOrderIdIn(orderIds).stream()
+                .filter(p -> p.getOrderId() != null && isActivePayment(p))
+                .toList();
+        if (!own.isEmpty()) {
+            // Voided allocations count here too: such a payment was allocated, so it is not applied again.
+            Set<UUID> allocated = paymentAllocationRepository
+                    .findByPaymentIdIn(own.stream().map(Payment::getId).toList()).stream()
+                    .map(PaymentAllocation::getPaymentId)
+                    .collect(Collectors.toSet());
+            own.stream()
+                    .filter(p -> !allocated.contains(p.getId()))
+                    .forEach(p -> applied.computeIfAbsent(p.getOrderId(), k -> new ArrayList<>())
+                            .add(new AppliedPayment(p, safe(p.getAmountPaid()))));
+        }
+        return applied;
+    }
+
+    private void addAppliedPayment(Map<String, BigDecimal[]> buckets, AppliedPayment applied,
+            List<PaymentSplit> splits, int dp) {
+        BigDecimal amount = applied.amount();
+        BigDecimal paid = safe(applied.payment().getAmountPaid());
+        if (!splits.isEmpty()) {
+            boolean whole = paid.signum() == 0 || paid.compareTo(amount) == 0;
+            for (PaymentSplit split : splits) {
+                BigDecimal part = whole ? safe(split.getAmount())
+                        : safe(split.getAmount()).multiply(amount).divide(paid, dp, RoundingMode.HALF_UP);
+                addPaymentBreakdownBucket(buckets, split.getPaymentMethod(), part);
+            }
+            return;
+        }
+        String method = normalizeReportPaymentMethod(applied.payment().getPaymentMethod());
+        if ("MIXED".equals(method)) {
+            BigDecimal half = amount.divide(BigDecimal.valueOf(2), dp, RoundingMode.HALF_UP);
+            addPaymentBreakdownBucket(buckets, "CASH", half);
+            addPaymentBreakdownBucket(buckets, "ONLINE", amount.subtract(half));
+        } else {
+            addPaymentBreakdownBucket(buckets, method, amount);
+        }
     }
 
     private void addPaymentBreakdownBucket(Map<String, BigDecimal[]> payMethodMap, String paymentMethod, BigDecimal amount) {

@@ -1,5 +1,6 @@
 package com.restaurant.pos.costing.query;
 
+import com.restaurant.pos.costing.command.CostingService;
 import com.restaurant.pos.costing.domain.ProductCost;
 import com.restaurant.pos.costing.dto.CostDetailLineDto;
 import com.restaurant.pos.costing.dto.CostDetailReportDto;
@@ -9,6 +10,9 @@ import com.restaurant.pos.inventory.repository.StockAdjustmentRepository;
 import com.restaurant.pos.inventory.repository.StockLedgerRepository;
 import com.restaurant.pos.inventory.repository.StockTransferRepository;
 import com.restaurant.pos.order.repository.OrderRepository;
+import com.restaurant.pos.product.domain.ProductRecipe;
+import com.restaurant.pos.product.repository.ProductRepository;
+import com.restaurant.pos.product.repository.VariantPricingRepository;
 import com.restaurant.pos.product.repository.VariantOptionRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -39,6 +43,9 @@ public class CostDetailReportService {
     private final StockTransferRepository stockTransferRepository;
     private final StockAdjustmentRepository stockAdjustmentRepository;
     private final VariantOptionRepository variantOptionRepository;
+    private final CostingService costingService;
+    private final ProductRepository productRepository;
+    private final VariantPricingRepository variantPricingRepository;
 
     /**
      * @param variantId   only movements of this variant; null for all (base product and variants)
@@ -64,6 +71,10 @@ public class CostDetailReportService {
                 .toList();
         BigDecimal opening = costLine.isEmpty() ? null : costLine.get(0).getCostBefore();
         BigDecimal closing = costLine.isEmpty() ? null : costLine.get(costLine.size() - 1).getCostAfter();
+        if (costLine.isEmpty()) {
+            // Nothing moved in the period: the cost from before it still applies.
+            opening = closing = costBefore(orgId, productId, variantId, start);
+        }
 
         List<StockLedger> lines = rows.stream()
                 .filter(r -> warehouseId == null || warehouseId.equals(r.getWarehouseId()))
@@ -110,7 +121,7 @@ public class CostDetailReportService {
         return CostDetailReportDto.builder()
                 .productId(productId)
                 .orgId(orgId)
-                .costingMethod(current != null && current.getCostingMethod() != null ? current.getCostingMethod().name() : null)
+                .costingMethod(costingService.resolveMethod(clientId, orgId).name())
                 .currentCost(current != null ? current.getCurrentCostPrice() : null)
                 .openingCost(opening)
                 .closingCost(closing)
@@ -119,7 +130,45 @@ public class CostDetailReportService {
                 .valueIn(valueIn)
                 .valueOut(valueOut)
                 .lines(dtos)
+                .variants(variants(orgId, productId))
+                .recipeItem(isRecipeItem(productId))
                 .build();
+    }
+
+    private BigDecimal costBefore(UUID orgId, UUID productId, UUID variantId, LocalDateTime date) {
+        var last = variantId == null
+                ? stockLedgerRepository
+                        .findFirstByOrgIdAndProductIdAndVariantIdIsNullAndCostAfterIsNotNullAndTransactionDateBeforeOrderByTransactionDateDesc(
+                                orgId, productId, date)
+                : stockLedgerRepository
+                        .findFirstByOrgIdAndProductIdAndVariantIdAndCostAfterIsNotNullAndTransactionDateBeforeOrderByTransactionDateDesc(
+                                orgId, productId, variantId, date);
+        return last.map(StockLedger::getCostAfter).orElse(null);
+    }
+
+    /**
+     * Variants the product is priced by, plus any that have moved stock: a product can take its
+     * variants from a variant group without pricing each one.
+     */
+    private List<CostDetailReportDto.Variant> variants(UUID orgId, UUID productId) {
+        Map<UUID, String> names = new java.util.LinkedHashMap<>();
+        variantPricingRepository.findByProductId(productId).stream()
+                .map(p -> p.getVariantOption())
+                .filter(Objects::nonNull)
+                .forEach(o -> names.put(o.getId(), o.getName()));
+        Set<UUID> moved = stockLedgerRepository.findVariantIds(orgId, productId).stream()
+                .filter(id -> !names.containsKey(id))
+                .collect(Collectors.toSet());
+        names.putAll(variantNames(moved));
+        return names.entrySet().stream()
+                .map(e -> new CostDetailReportDto.Variant(e.getKey(), e.getValue()))
+                .toList();
+    }
+
+    private boolean isRecipeItem(UUID productId) {
+        return productRepository.findById(productId)
+                .map(p -> p.getRecipeLines() != null && p.getRecipeLines().stream().anyMatch(ProductRecipe::isActive))
+                .orElse(false);
     }
 
     /** Document numbers of the referenced orders/POs, transfers and adjustments, keyed by id. */
