@@ -630,8 +630,10 @@ public class ReportService {
         }
 
         // Actual COGS from costed stock movements; orders without them fall back to product cost.
-        Map<UUID, BigDecimal> actualCogs = costingQueryService.saleCostByOrder(orders.stream()
-                .map(Order::getId).filter(Objects::nonNull).collect(Collectors.toList()));
+        List<UUID> costedOrderIds = orders.stream()
+                .map(Order::getId).filter(Objects::nonNull).collect(Collectors.toList());
+        Map<UUID, BigDecimal> actualCogs = costingQueryService.saleCostByOrder(costedOrderIds);
+        Map<UUID, BigDecimal> knownCogs = costingQueryService.knownSaleCost(costedOrderIds);
         UUID costOrgId = orgId != null ? orgId : TenantContext.getCurrentOrg();
         Map<String, BigDecimal> currentCosts = costingQueryService.currentCosts(costOrgId, productIds);
 
@@ -645,6 +647,7 @@ public class ReportService {
             if (orderCogs != null) {
                 cogs = cogs.add(orderCogs);
             } else if (o.getLines() != null) {
+                BigDecimal fallbackFrom = cogs;
                 for (OrderLine line : o.getLines()) {
                     if (line != null && line.isActive()) {
                         BigDecimal unitCost = BigDecimal.ZERO;
@@ -660,6 +663,10 @@ public class ReportService {
                         }
                         cogs = cogs.add(safe(unitCost).multiply(safe(line.getQuantity())));
                     }
+                }
+                BigDecimal known = o.getId() != null ? knownCogs.get(o.getId()) : null;
+                if (known != null) {
+                    cogs = fallbackFrom.add(cogs.subtract(fallbackFrom).max(known));
                 }
             }
         }

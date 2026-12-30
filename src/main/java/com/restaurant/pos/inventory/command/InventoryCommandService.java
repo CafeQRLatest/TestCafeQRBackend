@@ -1,6 +1,7 @@
 package com.restaurant.pos.inventory.command;
 
 import com.restaurant.pos.accounting.service.AccountingPostingService;
+import com.restaurant.pos.common.exception.BusinessException;
 import com.restaurant.pos.common.service.BranchContextService;
 import com.restaurant.pos.common.tenant.TenantContext;
 import com.restaurant.pos.common.util.SecurityUtils;
@@ -234,7 +235,22 @@ public class InventoryCommandService {
         String previousStatus = existing != null ? existing.getStatus() : null;
 
         UUID orgId = branchContext.requireWriteOrgId(adjustment.getOrgId());
-        
+
+        if (isCancelled(previousStatus)) {
+            if (isCancelled(adjustment.getStatus())) {
+                return existing;
+            }
+            throw new BusinessException("A cancelled stock adjustment cannot be reopened. Create a new one.");
+        }
+        if ("COMPLETED".equalsIgnoreCase(previousStatus)) {
+            // Stock is already posted: the only change allowed is cancelling, which reverses what was posted.
+            if (!isCancelled(adjustment.getStatus())) {
+                throw new BusinessException(
+                        "A completed stock adjustment cannot be changed. Cancel it and create a new one.");
+            }
+            return voidAdjustment(existing, adjustment.getStatus());
+        }
+
         adjustment.setClientId(clientId);
         adjustment.setOrgId(orgId);
 
@@ -256,40 +272,45 @@ public class InventoryCommandService {
         StockAdjustment saved = stockAdjustmentRepository.save(adjustment);
 
         if ("COMPLETED".equalsIgnoreCase(saved.getStatus()) && saved.getLines() != null) {
-            boolean alreadyCompleted = "COMPLETED".equalsIgnoreCase(previousStatus);
-            if (!alreadyCompleted) {
-                for (StockAdjustmentLine line : saved.getLines()) {
-                    // Stock going out is valued at the current stock cost, so the adjustment's
-                    // accounting journal matches the cost taken out of inventory.
-                    // Stock coming in without a cost entered is valued at the current stock cost too.
-                    boolean stockOut = line.getQuantityChange() != null && line.getQuantityChange().signum() < 0;
-                    boolean noCostEntered = line.getUnitCost() == null || line.getUnitCost().signum() <= 0;
-                    if (stockOut || noCostEntered) {
-                        BigDecimal current = costingService.getCurrentCost(saved.getOrgId(), line.getProductId(), line.getVariantId());
-                        if (current != null && current.signum() > 0) {
-                            line.setUnitCost(current);
-                        }
-                    }
-                    updateStock(saved.getWarehouseId(), line.getProductId(), line.getVariantId(), 
-                            line.getQuantityChange(), "ADJUSTMENT", saved.getId(), line.getUnitCost(),
-                            saved.getOrgId(), saved.getClientId());
-                }
-            }
-        } else if (("CANCELLED".equalsIgnoreCase(saved.getStatus()) || "VOIDED".equalsIgnoreCase(saved.getStatus()))
-                && "COMPLETED".equalsIgnoreCase(previousStatus) && saved.getLines() != null) {
-            // Voiding a completed adjustment puts the stock (and its cost) back the way it was.
             for (StockAdjustmentLine line : saved.getLines()) {
-                if (line.getQuantityChange() == null || line.getQuantityChange().signum() == 0) {
-                    continue;
+                // Stock going out is valued at the current stock cost, so the adjustment's
+                // accounting journal matches the cost taken out of inventory.
+                // Stock coming in without a cost entered is valued at the current stock cost too.
+                boolean stockOut = line.getQuantityChange() != null && line.getQuantityChange().signum() < 0;
+                boolean noCostEntered = line.getUnitCost() == null || line.getUnitCost().signum() <= 0;
+                if (stockOut || noCostEntered) {
+                    BigDecimal current = costingService.getCurrentCost(saved.getOrgId(), line.getProductId(), line.getVariantId());
+                    if (current != null && current.signum() > 0) {
+                        line.setUnitCost(current);
+                    }
                 }
-                updateStock(saved.getWarehouseId(), line.getProductId(), line.getVariantId(),
-                        line.getQuantityChange().negate(), "ADJUSTMENT_VOID", saved.getId(), line.getUnitCost(),
+                updateStock(saved.getWarehouseId(), line.getProductId(), line.getVariantId(), 
+                        line.getQuantityChange(), "ADJUSTMENT", saved.getId(), line.getUnitCost(),
                         saved.getOrgId(), saved.getClientId());
             }
-            accountingPostingService.reverseSource("STOCK_ADJUSTMENT", saved.getId(), "Stock adjustment voided");
         }
 
         accountingPostingService.postStockAdjustment(saved);
+        return saved;
+    }
+
+    private static boolean isCancelled(String status) {
+        return "CANCELLED".equalsIgnoreCase(status) || "VOIDED".equalsIgnoreCase(status);
+    }
+
+    /** Voiding a completed adjustment puts the stock (and its cost) back the way it was. */
+    private StockAdjustment voidAdjustment(StockAdjustment posted, String status) {
+        posted.setStatus(status);
+        StockAdjustment saved = stockAdjustmentRepository.save(posted);
+        for (StockAdjustmentLine line : saved.getLines()) {
+            if (line.getQuantityChange() == null || line.getQuantityChange().signum() == 0) {
+                continue;
+            }
+            updateStock(saved.getWarehouseId(), line.getProductId(), line.getVariantId(),
+                    line.getQuantityChange().negate(), "ADJUSTMENT_VOID", saved.getId(), line.getUnitCost(),
+                    saved.getOrgId(), saved.getClientId());
+        }
+        accountingPostingService.reverseSource("STOCK_ADJUSTMENT", saved.getId(), "Stock adjustment voided");
         return saved;
     }
 
@@ -315,11 +336,25 @@ public class InventoryCommandService {
             
             if (!SecurityUtils.isSuperAdmin() && activeOrgId != null 
                     && !activeOrgId.equals(sourceOrgId) && !activeOrgId.equals(destOrgId)) {
-                throw new com.restaurant.pos.common.exception.BusinessException(
+                throw new BusinessException(
                         "Selected branch does not match the source or destination branch of this transfer."
                 );
             }
             orgId = existing.getOrgId();
+            if (isCancelled(previousStatus)) {
+                if (isCancelled(transfer.getStatus())) {
+                    return existing;
+                }
+                throw new BusinessException("A cancelled stock transfer cannot be reopened. Create a new one.");
+            }
+            if ("COMPLETED".equalsIgnoreCase(previousStatus)) {
+                // Stock has already moved: the only change allowed is cancelling, which reverses what moved.
+                if (!isCancelled(transfer.getStatus())) {
+                    throw new BusinessException(
+                            "A completed stock transfer cannot be changed. Cancel it and create a new one.");
+                }
+                return voidTransfer(existing, transfer.getStatus());
+            }
             transfer.setOrgId(orgId);
         } else {
             orgId = branchContext.requireWriteOrgId(transfer.getOrgId());
@@ -363,12 +398,12 @@ public class InventoryCommandService {
                                 && product.getOrgId().equals(transferSourceOrgId)
                                 && product.getOrgId().equals(transferDestOrgId);
                         if (branchSpecific && !sameBranchTransfer) {
-                            throw new com.restaurant.pos.common.exception.BusinessException(
+                            throw new BusinessException(
                                     "Product '" + product.getName() + "' is branch-specific and cannot be transferred across branches."
                             );
                         }
                         if (product.getRecipeLines() != null && !product.getRecipeLines().isEmpty()) {
-                            throw new com.restaurant.pos.common.exception.BusinessException(
+                            throw new BusinessException(
                                     "Product '" + product.getName() + "' contains ingredients and cannot be transferred."
                             );
                         }
@@ -409,7 +444,7 @@ public class InventoryCommandService {
                         if (available.compareTo(BigDecimal.ZERO) <= 0) {
                             String msg = "'" + itemName + "' is out of stock (Available: 0, Required: " + reqQty + ").";
                             if (isBlock && !isDraft) {
-                                throw new com.restaurant.pos.common.exception.BusinessException(
+                                throw new BusinessException(
                                         "Cannot transfer non-stock item: " + msg
                                 );
                             } else if (isWarn) {
@@ -418,7 +453,7 @@ public class InventoryCommandService {
                         } else if (reqQty.compareTo(available) > 0) {
                             String msg = "Transfer quantity (" + reqQty + ") for '" + itemName + "' exceeds available stock (" + available + ").";
                             if (isBlock && !isDraft) {
-                                throw new com.restaurant.pos.common.exception.BusinessException(msg);
+                                throw new BusinessException(msg);
                             } else if (isWarn) {
                                 warnings.add(msg);
                             }
@@ -457,24 +492,26 @@ public class InventoryCommandService {
                             line.getTransferQuantity(), "TRANSFER_IN", saved.getId(), BigDecimal.ZERO, destOrgId);
                 }
             }
-        } else if ("CANCELLED".equalsIgnoreCase(saved.getStatus()) || "VOIDED".equalsIgnoreCase(saved.getStatus())) {
-            boolean wasAlreadyCompleted = "COMPLETED".equalsIgnoreCase(previousStatus);
-            if (wasAlreadyCompleted) {
-                Warehouse sourceWh = warehouseRepository.findById(saved.getSourceWarehouseId()).orElse(null);
-                Warehouse destWh = warehouseRepository.findById(saved.getDestWarehouseId()).orElse(null);
-                UUID sourceOrgId = sourceWh != null && sourceWh.getOrgId() != null ? sourceWh.getOrgId() : orgId;
-                UUID destOrgId = destWh != null && destWh.getOrgId() != null ? destWh.getOrgId() : orgId;
-
-                for (StockTransferLine line : saved.getLines()) {
-                    updateStock(saved.getSourceWarehouseId(), line.getProductId(), line.getVariantId(), 
-                            line.getTransferQuantity(), "TRANSFER_VOID_REVERT", saved.getId(), BigDecimal.ZERO, sourceOrgId);
-                    
-                    updateStock(saved.getDestWarehouseId(), line.getProductId(), line.getVariantId(), 
-                            line.getTransferQuantity().negate(), "TRANSFER_VOID_REVERT", saved.getId(), BigDecimal.ZERO, destOrgId);
-                }
-            }
         }
 
+        return saved;
+    }
+
+    /** Voiding a completed transfer moves the stock back to where it came from. */
+    private StockTransfer voidTransfer(StockTransfer posted, String status) {
+        posted.setStatus(status);
+        StockTransfer saved = stockTransferRepository.save(posted);
+        Warehouse sourceWh = warehouseRepository.findById(saved.getSourceWarehouseId()).orElse(null);
+        Warehouse destWh = warehouseRepository.findById(saved.getDestWarehouseId()).orElse(null);
+        UUID sourceOrgId = sourceWh != null && sourceWh.getOrgId() != null ? sourceWh.getOrgId() : saved.getOrgId();
+        UUID destOrgId = destWh != null && destWh.getOrgId() != null ? destWh.getOrgId() : saved.getOrgId();
+
+        for (StockTransferLine line : saved.getLines()) {
+            updateStock(saved.getSourceWarehouseId(), line.getProductId(), line.getVariantId(),
+                    line.getTransferQuantity(), "TRANSFER_VOID_REVERT", saved.getId(), BigDecimal.ZERO, sourceOrgId);
+            updateStock(saved.getDestWarehouseId(), line.getProductId(), line.getVariantId(),
+                    line.getTransferQuantity().negate(), "TRANSFER_VOID_REVERT", saved.getId(), BigDecimal.ZERO, destOrgId);
+        }
         return saved;
     }
 }

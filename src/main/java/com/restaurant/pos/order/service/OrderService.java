@@ -2755,6 +2755,9 @@ public class OrderService {
             reverseStockIntakeForPurchase(oldOrder);
         }
 
+        // The revision posts its own cost of goods sold, so the old order's must come off the books.
+        accountingPostingService.reverseSaleCogs(oldOrder, "Order revised");
+
         // Receipts recorded on the Credit Settlements screen are the customer's money, not part of the sale.
         // Like an ERP reverse-and-reissue, the revision keeps them and re-applies them to the new invoice
         // instead of voiding them with the old order (which made a settled customer owe the bill again).
@@ -4965,7 +4968,7 @@ public class OrderService {
         }
     }
 
-    private void deductStockForSale(Order order) {
+    public void deductStockForSale(Order order) {
         // A MERGED order's items moved to the target order and are deducted with it.
         if (order == null || "MERGED".equalsIgnoreCase(order.getOrderStatus())) {
             return;

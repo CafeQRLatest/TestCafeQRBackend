@@ -240,7 +240,7 @@ public class CostingService {
         Set<String> history = new java.util.HashSet<>(PURCHASE_IN_TYPES);
         history.addAll(PURCHASE_VOID_TYPES);
         List<StockLedger> rows = stockLedgerRepository
-                .findTop20ByOrgIdAndProductIdAndTransactionTypeInOrderByTransactionDateDesc(orgId, productId, history);
+                .findByOrgIdAndProductIdAndTransactionTypeInOrderByTransactionDateDesc(orgId, productId, history);
         if (rows == null) {
             return;
         }
@@ -349,7 +349,7 @@ public class CostingService {
     /** Unit cost of the most recent purchase receipt of the product in this org, or 0 when there is none. */
     private BigDecimal lastPurchaseCost(UUID orgId, UUID productId, UUID variantId) {
         List<StockLedger> rows = stockLedgerRepository
-                .findTop20ByOrgIdAndProductIdAndTransactionTypeInOrderByTransactionDateDesc(orgId, productId, PURCHASE_IN_TYPES);
+                .findByOrgIdAndProductIdAndTransactionTypeInOrderByTransactionDateDesc(orgId, productId, PURCHASE_IN_TYPES);
         if (rows == null) {
             return BigDecimal.ZERO;
         }

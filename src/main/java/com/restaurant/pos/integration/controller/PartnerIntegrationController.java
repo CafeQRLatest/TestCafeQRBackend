@@ -33,10 +33,8 @@ public class PartnerIntegrationController {
             @RequestHeader(value = "X-CafeQR-Signature", required = false) String signature,
             @RequestBody String rawBody) {
         try {
-            // Validate HMAC signature & timestamp if signature header is provided
-            if (signature != null && !signature.isBlank()) {
-                integrationService.validatePartnerRequest(rawBody, partnerKey, storeId, timestamp, signature);
-            }
+            // Every partner order must be signed
+            integrationService.validatePartnerRequest(rawBody, partnerKey, storeId, timestamp, signature);
 
             PartnerOrderRequestDto request = objectMapper.readValue(rawBody, PartnerOrderRequestDto.class);
             request.setStoreId(storeId);
@@ -72,9 +70,7 @@ public class PartnerIntegrationController {
             @RequestHeader(value = "X-CafeQR-Signature", required = false) String signature,
             @RequestBody String rawBody) {
         try {
-            if (signature != null && !signature.isBlank()) {
-                integrationService.validatePartnerRequest(rawBody, partnerKey, storeId, timestamp, signature);
-            }
+            integrationService.validatePartnerRequest(rawBody, partnerKey, storeId, timestamp, signature);
 
             PartnerOrderCancelDto request = objectMapper.readValue(rawBody, PartnerOrderCancelDto.class);
             request.setStoreId(storeId);

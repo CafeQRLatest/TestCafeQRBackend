@@ -14,6 +14,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -45,6 +46,34 @@ public class CostingQueryService {
             return result;
         }
         Set<UUID> incomplete = new HashSet<>();
+        sumSaleCost(orderIds, result, incomplete);
+        incomplete.forEach(result::remove);
+        return result;
+    }
+
+    /**
+     * The same totals including orders with an uncosted item: a floor for the fallback, so one item
+     * without a cost does not wipe out the cost known for the rest of the order.
+     */
+    public Map<UUID, BigDecimal> knownSaleCost(Collection<UUID> orderIds) {
+        Map<UUID, BigDecimal> result = new HashMap<>();
+        if (orderIds != null && !orderIds.isEmpty()) {
+            sumSaleCost(orderIds, result, new HashSet<>());
+        }
+        return result;
+    }
+
+    /** Signed value of a completed stock adjustment as the stock ledger costed it; empty if not costed. */
+    public Optional<BigDecimal> adjustmentValue(UUID adjustmentId) {
+        return stockLedgerRepository
+                .findByReferenceIdInAndTransactionTypeIn(List.of(adjustmentId), Set.of("ADJUSTMENT"))
+                .stream()
+                .filter(row -> row.getCostAfter() != null && row.getTotalCost() != null)
+                .map(StockLedger::getTotalCost)
+                .reduce(BigDecimal::add);
+    }
+
+    private void sumSaleCost(Collection<UUID> orderIds, Map<UUID, BigDecimal> result, Set<UUID> incomplete) {
         List<StockLedger> rows = stockLedgerRepository.findByReferenceIdInAndTransactionTypeIn(orderIds, SALE_COST_TYPES);
         for (StockLedger row : rows) {
             if (row.getCostAfter() == null || row.getTotalCost() == null) {
@@ -57,8 +86,6 @@ public class CostingQueryService {
             // Deductions carry a negative total cost; restores a positive one. COGS = -(sum).
             result.merge(row.getReferenceId(), row.getTotalCost().negate(), BigDecimal::add);
         }
-        incomplete.forEach(result::remove);
-        return result;
     }
 
     /** Current cost of one product/variant for an org, or null if it has never been costed. */

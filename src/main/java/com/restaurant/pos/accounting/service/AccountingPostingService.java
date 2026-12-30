@@ -1099,6 +1099,10 @@ public class AccountingPostingService {
                     costTotal = costTotal.add(unitCost.multiply(quantity(line.getQuantity())));
                 }
             }
+            if (order.getId() != null) {
+                costTotal = costTotal.max(costingQueryService.knownSaleCost(List.of(order.getId()))
+                        .getOrDefault(order.getId(), BigDecimal.ZERO));
+            }
         }
         costTotal = money(costTotal, dp);
         if (costTotal.compareTo(BigDecimal.ZERO) <= 0) {
@@ -1115,8 +1119,10 @@ public class AccountingPostingService {
 
     private Optional<JournalEntry> buildStockAdjustmentJournal(StockAdjustment adjustment) {
         int dp = currencyScale.decimalPlaces(adjustment.getClientId(), adjustment.getOrgId());
+        // The stock ledger holds what actually moved, at full precision; the lines are only a fallback.
+        Optional<BigDecimal> ledgerValue = costingQueryService.adjustmentValue(adjustment.getId());
         BigDecimal value = BigDecimal.ZERO;
-        if (adjustment.getLines() != null) {
+        if (ledgerValue.isEmpty() && adjustment.getLines() != null) {
             for (StockAdjustmentLine line : adjustment.getLines()) {
                 if (line == null || !"Y".equalsIgnoreCase(line.getIsActive())) {
 
@@ -1125,7 +1131,7 @@ public class AccountingPostingService {
                 value = value.add(quantity(line.getQuantityChange()).multiply(money(line.getUnitCost(), dp)));
             }
         }
-        value = money(value, dp);
+        value = money(ledgerValue.orElse(value), dp);
         if (value.compareTo(BigDecimal.ZERO) == 0) {
             return Optional.empty();
         }
@@ -1239,9 +1245,13 @@ public class AccountingPostingService {
             BigDecimal taxRate = money(line.getTaxRate(), dp);
             boolean isInclusive = "INCLUSIVE".equalsIgnoreCase(String.valueOf(line.getTaxType()));
             
-            BigDecimal lineGrossExTax = isInclusive 
+            // For tax on top, the stored line gross includes the tax on POS orders but not on QR and delivery
+            // orders, so work from the ex-tax unit price, which means the same on all of them.
+            BigDecimal lineGrossExTax = isInclusive
                     ? grossLine.divide(BigDecimal.ONE.add(taxRate.divide(BigDecimal.valueOf(100))), 4, RoundingMode.HALF_UP)
-                    : grossLine;
+                    : line.getUnitPriceExTax() != null && line.getQuantity() != null
+                            ? money(line.getUnitPriceExTax().multiply(line.getQuantity()), dp)
+                            : grossLine;
             
             BigDecimal lineDiscountExTax = lineGrossExTax.subtract(taxable).max(BigDecimal.ZERO);
             totalExTaxDiscount = totalExTaxDiscount.add(lineDiscountExTax);

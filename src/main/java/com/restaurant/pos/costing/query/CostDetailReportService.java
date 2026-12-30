@@ -85,15 +85,20 @@ public class CostDetailReportService {
         Map<UUID, String> variantNames = variantNames(lines.stream().map(StockLedger::getVariantId)
                 .filter(Objects::nonNull).collect(Collectors.toSet()));
 
+        // A transfer between two warehouses of this branch shows both sides but is neither stock in nor out.
+        // With one warehouse selected, only its own side is listed and it counts.
+        Set<String> internalTransfers = warehouseId == null ? internalTransfers(lines) : new java.util.HashSet<>();
+
         BigDecimal qtyIn = BigDecimal.ZERO, qtyOut = BigDecimal.ZERO, valueIn = BigDecimal.ZERO, valueOut = BigDecimal.ZERO;
         List<CostDetailLineDto> dtos = new java.util.ArrayList<>(lines.size());
         for (StockLedger r : lines) {
             BigDecimal qty = nz(r.getQuantityChange());
             BigDecimal total = r.getTotalCost() != null ? r.getTotalCost() : nz(r.getUnitCost()).multiply(qty);
-            if (qty.signum() > 0) {
+            boolean internal = internalTransfers.contains(transferKey(r));
+            if (!internal && qty.signum() > 0) {
                 qtyIn = qtyIn.add(qty);
                 valueIn = valueIn.add(total);
-            } else if (qty.signum() < 0) {
+            } else if (!internal && qty.signum() < 0) {
                 qtyOut = qtyOut.add(qty.negate());
                 valueOut = valueOut.add(total.negate());
             }
@@ -113,6 +118,7 @@ public class CostDetailReportService {
                     .costBefore(r.getCostBefore())
                     .costAfter(r.getCostAfter())
                     .costed(r.getCostAfter() != null)
+                    .internalTransfer(internal)
                     .build());
         }
 
@@ -133,6 +139,29 @@ public class CostDetailReportService {
                 .variants(variants(orgId, productId))
                 .recipeItem(isRecipeItem(productId))
                 .build();
+    }
+
+    /** Transfer movements of one document that went both out of and into this branch. */
+    private static Set<String> internalTransfers(List<StockLedger> lines) {
+        Set<String> in = new java.util.HashSet<>();
+        Set<String> out = new java.util.HashSet<>();
+        for (StockLedger r : lines) {
+            String key = transferKey(r);
+            if (key != null) {
+                (nz(r.getQuantityChange()).signum() > 0 ? in : out).add(key);
+            }
+        }
+        in.retainAll(out);
+        return in;
+    }
+
+    /** Groups a transfer's rows (the move and its cancellation separately); null for other movements. */
+    private static String transferKey(StockLedger r) {
+        String type = r.getTransactionType();
+        if (type == null || !type.startsWith("TRANSFER") || r.getReferenceId() == null) {
+            return null;
+        }
+        return r.getReferenceId() + ":" + type.contains("VOID") + ":" + r.getVariantId();
     }
 
     private BigDecimal costBefore(UUID orgId, UUID productId, UUID variantId, LocalDateTime date) {

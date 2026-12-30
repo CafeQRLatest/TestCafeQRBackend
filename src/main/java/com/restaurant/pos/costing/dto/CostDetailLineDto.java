@@ -36,4 +36,7 @@ public class CostDetailLineDto {
     private BigDecimal costAfter;
     /** False for movements written before inventory costing existed (no cost before/after). */
     private boolean costed;
+
+    /** One side of a transfer between two warehouses of this branch: listed, but not stock in or out. */
+    private boolean internalTransfer;
 }

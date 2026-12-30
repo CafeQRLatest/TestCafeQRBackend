@@ -100,10 +100,17 @@ public class RazorpayService {
 
     public JsonNode fetchOrder(String orderId) {
         ensureConfigured();
+        return fetchOrderWithKeys(orderId, keyId, keySecret);
+    }
+
+    private JsonNode fetchOrderWithKeys(String orderId, String id, String secret) {
+        if (orderId == null || !orderId.matches("[A-Za-z0-9_]+")) {
+            throw new BusinessException("Invalid Razorpay order id");
+        }
         try {
             HttpRequest request = HttpRequest.newBuilder(URI.create("https://api.razorpay.com/v1/orders/" + orderId))
                     .header("Authorization", "Basic " + Base64.getEncoder()
-                            .encodeToString((keyId + ":" + keySecret).getBytes(StandardCharsets.UTF_8)))
+                            .encodeToString((id + ":" + secret).getBytes(StandardCharsets.UTF_8)))
                     .GET()
                     .build();
 
@@ -241,5 +248,10 @@ public class RazorpayService {
 
     private boolean isBlank(String value) {
         return value == null || value.isBlank();
+    }
+
+    /** Amount, in the gateway's minor unit, of an order created with the given keys. */
+    public long fetchOrderAmountInPaise(String orderId, String customKeyId, String customKeySecret) {
+        return fetchOrderWithKeys(orderId, customKeyId, customKeySecret).path("amount").asLong();
     }
 }

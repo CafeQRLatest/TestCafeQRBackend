@@ -6,6 +6,9 @@ import com.restaurant.pos.auth.domain.Menu;
 import com.restaurant.pos.auth.repository.RoleRepository;
 import com.restaurant.pos.auth.repository.PermissionRepository;
 import com.restaurant.pos.auth.repository.MenuRepository;
+import com.restaurant.pos.auth.repository.UserRepository;
+import com.restaurant.pos.common.exception.BusinessException;
+import com.restaurant.pos.common.exception.ResourceNotFoundException;
 import com.restaurant.pos.common.tenant.TenantContext;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -22,6 +25,7 @@ public class RoleService {
     private final RoleRepository repository;
     private final PermissionRepository permissionRepository;
     private final MenuRepository menuRepository;
+    private final UserRepository userRepository;
 
     public List<RoleEntity> getMyRoles() {
         UUID currentTenant = TenantContext.getCurrentTenant();
@@ -52,10 +56,37 @@ public class RoleService {
 
     @Transactional
     public RoleEntity saveRole(RoleEntity role) {
-        if (role.getClientId() == null) {
-            role.setClientId(TenantContext.getCurrentTenant());
+        UUID tenant = TenantContext.getCurrentTenant();
+        if (tenant == null) {
+            throw new BusinessException("No business is selected for this session.");
         }
-        return repository.save(role);
+        UUID sharedRoleId = null;
+        if (role.getId() != null) {
+            RoleEntity existing = repository.findById(role.getId())
+                    .filter(r -> r.getClientId() == null || tenant.equals(r.getClientId()))
+                    .orElseThrow(() -> new ResourceNotFoundException("Role not found"));
+            if (existing.getClientId() == null) {
+                if (repository.findByNameAndClientId(role.getName(), tenant).isPresent()) {
+                    throw new BusinessException("Your business already has a role named " + role.getName() + ".");
+                }
+                // Shared roles are used by every tenant: edit a private copy instead
+                sharedRoleId = existing.getId();
+                role.setId(null);
+            }
+        }
+        role.setClientId(tenant);
+        RoleEntity saved = repository.save(role);
+        if (sharedRoleId != null) {
+            moveOwnUsers(tenant, sharedRoleId, saved);
+        }
+        return saved;
+    }
+
+    /** Managed entities: the new role is flushed with the surrounding transaction. */
+    private void moveOwnUsers(UUID tenant, UUID fromRoleId, RoleEntity to) {
+        userRepository.findAllByClientId(tenant).stream()
+                .filter(u -> u.getRoleEntity() != null && fromRoleId.equals(u.getRoleEntity().getId()))
+                .forEach(u -> u.setRoleEntity(to));
     }
 
     @Transactional

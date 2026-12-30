@@ -170,4 +170,23 @@ class CostDetailReportServiceTest {
         assertThat(report.getLines().get(0).isCosted()).isFalse();
         assertThat(report.getOpeningCost()).isNull();
     }
+
+    @Test
+    void transferBetweenTwoWarehousesOfTheBranchIsNotCountedInTotals() {
+        UUID transfer = UUID.randomUUID();
+        StockLedger out = row(whA, "TRANSFER_OUT", "-4", "100", "100", "100", 2);
+        out.setReferenceId(transfer);
+        StockLedger in = row(whB, "TRANSFER_IN", "4", "100", "100", "100", 3);
+        in.setReferenceId(transfer);
+        List<StockLedger> rows = List.of(row(whA, "PURCHASE_RECEIPT", "10", "100", "0", "100", 1), out, in);
+
+        CostDetailReportDto all = service(rows).report(null, org, product, null, null, null, null);
+        assertThat(all.getLines()).hasSize(3);
+        assertThat(all.getQtyIn()).isEqualByComparingTo("10");
+        assertThat(all.getQtyOut()).isEqualByComparingTo("0");
+        assertThat(all.getLines()).filteredOn(l -> l.isInternalTransfer()).hasSize(2);
+
+        CostDetailReportDto source = service(rows).report(null, org, product, null, whA, null, null);
+        assertThat(source.getQtyOut()).isEqualByComparingTo("4");
+    }
 }

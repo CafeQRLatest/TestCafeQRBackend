@@ -1,5 +1,6 @@
 package com.restaurant.pos.delivery.api;
 
+import com.restaurant.pos.auth.service.CustomerAccessService;
 import com.restaurant.pos.common.dto.ApiResponse;
 import com.restaurant.pos.delivery.command.CreateDeliveryOrderCommand;
 import com.restaurant.pos.delivery.command.CreateDeliveryPaymentCommand;
@@ -28,11 +29,15 @@ import java.util.UUID;
 public class DeliveryCommandController {
 
     private final DeliveryCommandService commandService;
+    private final CustomerAccessService customerAccess;
 
     @PostMapping("/customer/profile")
     @Operation(summary = "Save Customer Profile", description = "Updates ERP customer profile details.")
     public ResponseEntity<ApiResponse<Map<String, Object>>> saveCustomerProfile(
-            @RequestBody Map<String, Object> payload) {
+            @RequestBody Map<String, Object> payload,
+            @RequestHeader(value = CustomerAccessService.HEADER, required = false) String customerToken) {
+        customerAccess.require(customerToken, UUID.fromString(String.valueOf(payload.get("clientId"))),
+                (String) payload.get("email"));
         log.info("Saving customer profile payload: {}", payload.keySet());
         Map<String, Object> result = commandService.saveCustomerProfile(payload);
         return ResponseEntity.ok(ApiResponse.success(result));

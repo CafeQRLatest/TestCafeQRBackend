@@ -3,6 +3,7 @@ package com.restaurant.pos.costing.api;
 import com.restaurant.pos.common.dto.ApiResponse;
 import com.restaurant.pos.common.security.StaffAccess;
 import com.restaurant.pos.common.tenant.TenantContext;
+import com.restaurant.pos.common.util.SecurityUtils;
 import com.restaurant.pos.common.exception.BusinessException;
 import com.restaurant.pos.costing.dto.CostDetailReportDto;
 import com.restaurant.pos.costing.dto.ProductCostDto;
@@ -43,7 +44,7 @@ public class CostingQueryController {
             @PathVariable UUID productId,
             @RequestParam(value = "orgId", required = false) UUID orgId) {
         UUID clientId = TenantContext.getCurrentTenant();
-        UUID effectiveOrgId = orgId != null ? orgId : TenantContext.getCurrentOrg();
+        UUID effectiveOrgId = readableOrgId(orgId);
         return ResponseEntity.ok(ApiResponse.success(
                 costingQueryService.productCosts(clientId, effectiveOrgId, productId)));
     }
@@ -61,12 +62,24 @@ public class CostingQueryController {
             @RequestParam(value = "to", required = false) String to,
             @RequestParam(value = "orgId", required = false) UUID orgId) {
         UUID clientId = TenantContext.getCurrentTenant();
-        UUID effectiveOrgId = orgId != null ? orgId : TenantContext.getCurrentOrg();
+        UUID effectiveOrgId = readableOrgId(orgId);
         if (effectiveOrgId == null) {
             throw new BusinessException("Select a branch to view the product cost report");
         }
         return ResponseEntity.ok(ApiResponse.success(costDetailReportService.report(
                 clientId, effectiveOrgId, productId, variantId, warehouseId, parseUtc(from), parseUtc(to))));
+    }
+
+    /** Costs are per branch: with a branch selected, only a Super Admin may ask for another one. */
+    private static UUID readableOrgId(UUID requested) {
+        UUID selected = TenantContext.getCurrentOrg();
+        if (requested == null) {
+            return selected;
+        }
+        if (selected != null && !selected.equals(requested) && !SecurityUtils.isSuperAdmin()) {
+            throw new BusinessException("The requested branch does not match the active branch.");
+        }
+        return requested;
     }
 
     /** Stock ledger timestamps are stored in UTC; accept an ISO instant/offset or a plain UTC local date-time. */

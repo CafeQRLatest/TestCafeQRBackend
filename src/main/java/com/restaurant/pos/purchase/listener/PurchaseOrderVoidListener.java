@@ -1,5 +1,6 @@
  package com.restaurant.pos.purchase.listener;
 
+import com.restaurant.pos.accounting.service.AccountingPostingService;
 import com.restaurant.pos.common.exception.BusinessException;
 import com.restaurant.pos.inventory.service.InventoryService;
 import com.restaurant.pos.invoice.domain.Invoice;
@@ -32,6 +33,7 @@ public class PurchaseOrderVoidListener {
     private final InvoiceRepository invoiceRepository;
     private final PaymentRepository paymentRepository;
     private final InventoryService inventoryService;
+    private final AccountingPostingService accountingPostingService;
 
     @EventListener
     @Transactional
@@ -50,6 +52,7 @@ public class PurchaseOrderVoidListener {
             List<Invoice> invoices = invoiceRepository.findByOrderId(orderId);
             if (invoices != null && !invoices.isEmpty()) {
                 for (Invoice invoice : invoices) {
+                    accountingPostingService.reverseInvoice(invoice, "Purchase voided");
                     invoice.setStatus("VOID");
                     invoice.setDocStatus("VOID");
                     invoice.setIsactive("N");
@@ -63,6 +66,7 @@ public class PurchaseOrderVoidListener {
             List<Payment> payments = paymentRepository.findByOrderId(orderId);
             if (payments != null && !payments.isEmpty()) {
                 for (Payment payment : payments) {
+                    accountingPostingService.reversePayment(payment, "Purchase voided");
                     payment.setDocStatus("VOID");
                     payment.setIsactive("N");
                     paymentRepository.save(payment);

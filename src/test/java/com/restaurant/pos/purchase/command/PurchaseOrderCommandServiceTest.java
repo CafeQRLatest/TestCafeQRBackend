@@ -45,6 +45,9 @@ class PurchaseOrderCommandServiceTest {
     private DocumentSequenceService documentSequenceService;
     private VendorRepository vendorRepository;
     private PurchaseOrderCommandService service;
+    private InvoiceRepository invoiceRepository;
+    private PaymentRepository paymentRepository;
+    private com.restaurant.pos.accounting.service.AccountingPostingService accounting;
     private UUID clientId;
     private UUID orgId;
     private UUID vendorId;
@@ -57,6 +60,9 @@ class PurchaseOrderCommandServiceTest {
         branchContext = mock(BranchContextService.class);
         documentSequenceService = mock(DocumentSequenceService.class);
         vendorRepository = mock(VendorRepository.class);
+        invoiceRepository = mock(InvoiceRepository.class);
+        paymentRepository = mock(PaymentRepository.class);
+        accounting = mock(com.restaurant.pos.accounting.service.AccountingPostingService.class);
         service = new PurchaseOrderCommandService(
                 orderRepository,
                 documentSequenceService,
@@ -64,10 +70,11 @@ class PurchaseOrderCommandServiceTest {
                 branchContext,
                 mock(ApplicationEventPublisher.class),
                 mock(InventoryService.class),
-                mock(InvoiceRepository.class),
-                mock(PaymentRepository.class),
+                invoiceRepository,
+                paymentRepository,
                 mock(PlatformTransactionManager.class),
-                vendorRepository
+                vendorRepository,
+                accounting
         );
         clientId = UUID.randomUUID();
         orgId = UUID.randomUUID();
@@ -98,6 +105,31 @@ class PurchaseOrderCommandServiceTest {
     @AfterEach
     void tearDown() {
         TenantContext.clear();
+    }
+
+    @Test
+    void revisingAConfirmedPurchaseReversesTheOldBillAndPaymentJournals() {
+        PurchaseOrder confirmed = purchase("PO-0009", "INV-9009", false);
+        confirmed.setId(UUID.randomUUID());
+        confirmed.setClientId(clientId);
+        confirmed.setOrgId(orgId);
+        confirmed.setOrderStatus("CONFIRMED");
+        OrderLine line = new OrderLine();
+        line.setProductId(UUID.randomUUID());
+        line.setQuantity(BigDecimal.ONE);
+        line.setUnitPrice(BigDecimal.TEN);
+        confirmed.addLine(line);
+        var bill = new com.restaurant.pos.invoice.domain.Invoice();
+        var payment = new com.restaurant.pos.order.domain.Payment();
+        when(orderRepository.findByIdAndClientId(confirmed.getId(), clientId)).thenReturn(Optional.of(confirmed));
+        when(invoiceRepository.findByOrderId(confirmed.getId())).thenReturn(List.of(bill));
+        when(paymentRepository.findByOrderId(confirmed.getId())).thenReturn(List.of(payment));
+
+        service.updatePurchaseOrder(confirmed.getId(),
+                new com.restaurant.pos.purchase.command.UpdatePurchaseOrderCommand());
+
+        verify(accounting).reverseInvoice(eq(bill), anyString());
+        verify(accounting).reversePayment(eq(payment), anyString());
     }
 
     @Test
