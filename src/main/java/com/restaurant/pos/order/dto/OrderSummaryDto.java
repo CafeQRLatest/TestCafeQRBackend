@@ -68,5 +68,7 @@ public class OrderSummaryDto {
     private Integer billOrderCount;
     private BigDecimal billTotal;
     private String billTableLabel;
+    private String billOrderNos;
+    private Integer billItemCount;
     private Boolean billHasCancelled;
 }

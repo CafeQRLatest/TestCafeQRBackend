@@ -82,6 +82,24 @@ class PrintJobServiceBillTest {
     }
 
     @Test
+    void sectionsWithoutATableAreHeadedByTheirOrderType() {
+        Order table = order("SO-1", "INV-1", "T1", "100.00");
+        table.setFulfillmentType("DINE_IN");
+        Order takeaway = order("SO-2", "INV-2", null, "60.00");
+        takeaway.setFulfillmentType("TAKEAWAY");
+
+        PrintJob job = service.enqueueCombinedBill(List.of(table, takeaway), "MB-1", List.of());
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> payload = (Map<String, Object>) service.payload(job).get("order");
+        List<?> sections = (List<?>) payload.get("billSections");
+        assertThat(((Map<?, ?>) sections.get(0)).get("typeLabel")).isNull();
+        assertThat(((Map<?, ?>) sections.get(1)).get("typeLabel")).isEqualTo("Takeaway");
+        assertThat(payload.get("fulfillmentType")).isEqualTo("MIXED");
+        assertThat(payload.get("tableNumber")).isEqualTo("T1");
+    }
+
+    @Test
     void combinedDedupeKeyDiffersFromTheFirstOrdersOwnBill() {
         Order first = order("SO-1", "INV-1", "T1", "100.00");
         Order second = order("SO-2", "INV-2", "T2", "60.00");

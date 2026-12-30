@@ -25,8 +25,8 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.time.LocalDate;
-import java.time.format.DateTimeFormatter;
+import com.restaurant.pos.sequence.domain.DocumentType;
+import com.restaurant.pos.sequence.service.DocumentSequenceService;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -54,6 +54,7 @@ public class BillService {
     private final PaymentRepository paymentRepository;
     private final PushNotificationService pushNotificationService;
     private final PrintJobService printJobService;
+    private final DocumentSequenceService sequenceService;
 
     @Transactional(readOnly = true)
     public BillResponse preview(BillPreviewRequest request) {
@@ -264,10 +265,6 @@ public class BillService {
         }
         String payment = upper(order.getPaymentStatus());
         if ("PAID".equals(payment) || "PARTIAL".equals(payment)) return "already has a payment.";
-        if (!"DINE_IN".equals(upper(order.getFulfillmentType()))
-                || (order.getTableId() == null && order.getTableNumber() == null)) {
-            return "is not a table order.";
-        }
         if (order.getBillGroupId() != null) return "is already part of a merged bill.";
         if (positive(order.getLoyaltyAmount())) return "has a loyalty discount, which a merged bill cannot carry.";
         if (orderService.hasCarriedSettlements(order)) return "already has payments from Credit Settlements.";
@@ -353,8 +350,7 @@ public class BillService {
 
     private BillGroup saveGroup(UUID clientId, UUID orgId, List<String> references) {
         UUID id = UUID.randomUUID();
-        String billNo = "MB-" + LocalDate.now().format(DateTimeFormatter.ofPattern("yyMMdd")) + "-"
-                + id.toString().substring(0, 6).toUpperCase();
+        String billNo = sequenceService.generateNextSequence(DocumentType.MERGED_BILL, orgId);
         return billGroupRepository.save(BillGroup.builder()
                 .id(id)
                 .clientId(clientId)

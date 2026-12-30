@@ -82,6 +82,12 @@ class SalesHistoryBillGroupTest {
                         .getValues());
     }
 
+    private void line(String orderNo) {
+        sql("INSERT INTO order_lines (id, order_id, isactive, quantity) "
+                + "SELECT :id, o.id, 'Y', 3 FROM orders o WHERE o.order_no = :no AND o.client_id = :c",
+                Map.of("id", UUID.randomUUID(), "no", orderNo, "c", clientId));
+    }
+
     private SalesDashboardResponse dashboard(String search, int size) {
         return service.getDashboard(SalesDashboardQuery.builder()
                 .from(now.minusSeconds(86_400)).to(now.plusSeconds(60))
@@ -97,6 +103,9 @@ class SalesHistoryBillGroupTest {
     @Test
     void twoMembersReturnOneRowAndTotalElementsCountsBills() {
         billAndOneSingle();
+        line("A-1");
+        line("A-1");
+        line("B-2");
 
         var page = dashboard(null, 20).getOrders();
 
@@ -108,6 +117,8 @@ class SalesHistoryBillGroupTest {
         assertThat(bill.getBillOrderCount()).isEqualTo(2);
         assertThat(bill.getBillTotal()).isEqualByComparingTo("35.00");
         assertThat(bill.getBillTableLabel()).isEqualTo("T1 + T2");
+        assertThat(bill.getBillOrderNos()).isEqualTo("A-1, B-2");
+        assertThat(bill.getBillItemCount()).as("lines, not quantity, across both orders").isEqualTo(3);
         assertThat(bill.getBillHasCancelled()).isFalse();
         assertThat(page.getContent().get(0).getBillGroupId()).isNull();
     }

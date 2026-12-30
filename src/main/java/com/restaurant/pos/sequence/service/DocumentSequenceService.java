@@ -4,6 +4,7 @@ import com.restaurant.pos.common.exception.BusinessException;
 import com.restaurant.pos.common.service.BranchContextService;
 import com.restaurant.pos.common.tenant.TenantContext;
 import com.restaurant.pos.invoice.repository.InvoiceRepository;
+import com.restaurant.pos.order.repository.BillGroupRepository;
 import com.restaurant.pos.order.repository.OrderRepository;
 import com.restaurant.pos.order.repository.PaymentRepository;
 import com.restaurant.pos.sequence.domain.DocumentSequence;
@@ -35,6 +36,7 @@ public class DocumentSequenceService {
     private final InvoiceRepository invoiceRepository;
     private final PaymentRepository paymentRepository;
     private final ExpenseRepository expenseRepository;
+    private final BillGroupRepository billGroupRepository;
     private final BranchContextService branchContext;
 
     /**
@@ -185,6 +187,7 @@ public class DocumentSequenceService {
             case INBOUND_PAYMENT, OUTBOUND_PAYMENT, PAYMENT_IN, PAYMENT_OUT ->
                     paymentRepository.existsByClientIdAndOrgIdAndReferenceNo(clientId, orgId, documentNo);
             case STOCK_ADJUSTMENT, STOCK_TRANSFER, PRODUCTION_ORDER, JOURNAL_ENTRY -> false;
+            case MERGED_BILL -> billGroupRepository.existsByClientIdAndOrgIdAndBillNo(clientId, orgId, documentNo);
         };
     }
 
@@ -207,6 +210,7 @@ public class DocumentSequenceService {
             case STOCK_TRANSFER -> "ST-";
             case PRODUCTION_ORDER -> "PRD-";
             case JOURNAL_ENTRY -> "JE-";
+            case MERGED_BILL -> "MB-";
         };
 
         DocumentSequence seq = DocumentSequence.builder()

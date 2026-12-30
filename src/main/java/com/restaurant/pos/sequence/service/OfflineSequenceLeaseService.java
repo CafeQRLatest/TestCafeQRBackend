@@ -239,7 +239,7 @@ public class OfflineSequenceLeaseService {
                     invoiceRepository.existsByClientIdAndOrgIdAndInvoiceNo(clientId, orgId, documentNo);
             case INBOUND_PAYMENT, OUTBOUND_PAYMENT, PAYMENT_IN, PAYMENT_OUT ->
                     paymentRepository.existsByClientIdAndOrgIdAndReferenceNo(clientId, orgId, documentNo);
-            case STOCK_ADJUSTMENT, STOCK_TRANSFER, PRODUCTION_ORDER, JOURNAL_ENTRY -> false;
+            case STOCK_ADJUSTMENT, STOCK_TRANSFER, PRODUCTION_ORDER, JOURNAL_ENTRY, MERGED_BILL -> false;
         };
     }
 
@@ -262,6 +262,7 @@ public class OfflineSequenceLeaseService {
             case STOCK_TRANSFER -> "ST-";
             case PRODUCTION_ORDER -> "PRD-";
             case JOURNAL_ENTRY -> "JE-";
+            case MERGED_BILL -> "MB-";
         };
 
         DocumentSequence seq = DocumentSequence.builder()

@@ -53,6 +53,8 @@ class BillServiceTest {
         orderRepository = mock(OrderRepository.class);
         orderService = mock(OrderService.class);
         billGroupRepository = mock(BillGroupRepository.class);
+        com.restaurant.pos.sequence.service.DocumentSequenceService sequenceService =
+                mock(com.restaurant.pos.sequence.service.DocumentSequenceService.class);
         configurationService = mock(SystemConfigurationService.class);
         pushService = mock(PushNotificationService.class);
         CurrencyScaleService scale = mock(CurrencyScaleService.class);
@@ -74,7 +76,9 @@ class BillServiceTest {
         OrderDtoMapper mapper = mock(OrderDtoMapper.class);
         when(mapper.toResponseDto(any(Order.class))).thenReturn(new OrderResponseDto());
         service = new BillService(orderRepository, orderService, billGroupRepository, configurationService,
-                new OrderCalculationService(), scale, mapper, mock(PaymentRepository.class), pushService, mock(com.restaurant.pos.print.service.PrintJobService.class));
+                new OrderCalculationService(), scale, mapper, mock(PaymentRepository.class), pushService, mock(com.restaurant.pos.print.service.PrintJobService.class), sequenceService);
+        when(sequenceService.generateNextSequence(com.restaurant.pos.sequence.domain.DocumentType.MERGED_BILL, orgId))
+                .thenReturn("MB-2026-0000001-HQ");
     }
 
     @AfterEach
@@ -230,8 +234,6 @@ class BillServiceTest {
                 o -> o.setOrderStatus("VOID"), o -> o.setOrderStatus("MERGED"),
                 o -> o.setPaymentStatus("PAID"), o -> o.setPaymentStatus("PARTIAL"),
                 o -> o.setOrderType(OrderType.PURCHASE), o -> o.setIsactive("N"),
-                o -> o.setFulfillmentType("TAKEAWAY"),
-                o -> { o.setTableId(null); o.setTableNumber(null); },
                 o -> o.setOrgId(UUID.randomUUID()), o -> o.setBillGroupId(UUID.randomUUID()),
                 o -> o.setLoyaltyAmount(BigDecimal.TEN), o -> o.setGrandTotal(BigDecimal.ZERO)
         ).map(Arguments::of);
@@ -247,6 +249,18 @@ class BillServiceTest {
         assertThatThrownBy(() -> service.preview(previewOf(good, bad)))
                 .isInstanceOf(RuntimeException.class)
                 .hasMessageContaining("B-77");
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"TAKEAWAY", "DELIVERY"})
+    void mergesAnOrderWithoutATableWithATableOrder(String type) {
+        Order table = order("A", "10");
+        Order other = order("B", "15");
+        other.setFulfillmentType(type);
+        other.setTableId(null);
+        other.setTableNumber(null);
+
+        assertThat(service.preview(previewOf(table, other)).getSubtotal()).isEqualByComparingTo("25");
     }
 
     @Test
@@ -387,7 +401,7 @@ class BillServiceTest {
         ArgumentCaptor<Order> pushed = ArgumentCaptor.forClass(Order.class);
         verify(pushService).sendOrderSettledPush(pushed.capture());
         assertThat(pushed.getValue().getGrandTotal()).isEqualByComparingTo("20");
-        assertThat(pushed.getValue().getOrderNo()).startsWith("MB-");
+        assertThat(pushed.getValue().getOrderNo()).as("numbered by the Merged Bill sequence").isEqualTo("MB-2026-0000001-HQ");
     }
 
     @Test

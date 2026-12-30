@@ -9,4 +9,6 @@ import java.util.UUID;
 public interface BillGroupRepository extends JpaRepository<BillGroup, UUID> {
 
     Optional<BillGroup> findByIdAndClientId(UUID id, UUID clientId);
+
+    boolean existsByClientIdAndOrgIdAndBillNo(UUID clientId, UUID orgId, String billNo);
 }

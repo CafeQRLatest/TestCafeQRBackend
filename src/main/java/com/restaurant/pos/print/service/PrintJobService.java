@@ -307,6 +307,11 @@ public class PrintJobService {
         combined.put("invoiceNo", invoices);
         combined.put("invoice_no", invoices);
         String tables = joined(orders, Order::getTableNumber, " + ");
+        java.util.Set<String> types = orders.stream().map(PrintJobService::fulfillmentOf)
+                .collect(java.util.stream.Collectors.toSet());
+        String type = types.size() > 1 ? "MIXED" : types.iterator().next();
+        combined.put("fulfillmentType", type);
+        combined.put("fulfillment_type", type);
         combined.put("tableNumber", tables);
         combined.put("table_number", tables);
         combined.remove("dailyBillNo");
@@ -329,6 +334,8 @@ public class PrintJobService {
             Order order = orders.get(i);
             Map<String, Object> section = new LinkedHashMap<>();
             section.put("tableLabel", order.getTableNumber());
+            section.put("typeLabel", order.getTableNumber() == null || order.getTableNumber().isBlank()
+                    ? typeLabel(fulfillmentOf(order)) : null);
             section.put("invoiceNo", order.getInvoiceNo());
             section.put("orderNo", order.getOrderNo());
             section.put("lines", snapshots.get(i).get("lines"));
@@ -341,6 +348,19 @@ public class PrintJobService {
         UUID clientId = first.getClientId() != null ? first.getClientId() : TenantContext.getCurrentTenant();
         String dedupeKey = combinedId.substring(0, Math.min(41, combinedId.length())) + ":BILL:manual:" + UUID.randomUUID();
         return persistJob(first, combined, PrintJobKind.BILL, "manual", dedupeKey, clientId, null);
+    }
+
+    private static String fulfillmentOf(Order order) {
+        String type = order.getFulfillmentType();
+        return type == null || type.isBlank() ? "DINE_IN" : type.toUpperCase();
+    }
+
+    private static String typeLabel(String type) {
+        return switch (type) {
+            case "TAKEAWAY" -> "Takeaway";
+            case "DELIVERY" -> "Delivery";
+            default -> "Counter";
+        };
     }
 
     private static String joined(List<Order> orders, java.util.function.Function<Order, String> field, String separator) {

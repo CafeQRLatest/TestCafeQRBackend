@@ -423,7 +423,10 @@ public class SalesQueryService {
         String sql = "SELECT m.bill_group_id, b.bill_no, COUNT(*) AS order_count, " +
                 "COALESCE(SUM(m.grand_total) FILTER (WHERE m.order_status <> 'CANCELLED'), 0) AS bill_total, " +
                 "STRING_AGG(m.table_number, ' + ' ORDER BY m.created_at, m.id) AS table_label, " +
-                "BOOL_OR(m.order_status = 'CANCELLED') AS has_cancelled " +
+                "STRING_AGG(m.order_no, ', ' ORDER BY m.order_no) AS order_nos, " +
+                "BOOL_OR(m.order_status = 'CANCELLED') AS has_cancelled, " +
+                "COALESCE(SUM((SELECT COUNT(*) FROM order_lines ol WHERE ol.order_id = m.id AND ol.isactive = 'Y')) " +
+                "  FILTER (WHERE m.order_status <> 'CANCELLED'), 0) AS item_count " +
                 "FROM orders m JOIN bill_groups b ON b.id = m.bill_group_id " +
                 "WHERE m.bill_group_id IN (:billIds) AND m.isactive = 'Y' AND m.order_status <> 'VOID' " +
                 "  AND m.order_no NOT LIKE '%\\_VOID\\_%' ESCAPE '\\' " +
@@ -436,6 +439,8 @@ public class SalesQueryService {
                         order.setBillOrderCount(((Number) row.get("order_count")).intValue());
                         order.setBillTotal((BigDecimal) row.get("bill_total"));
                         order.setBillTableLabel((String) row.get("table_label"));
+                        order.setBillOrderNos((String) row.get("order_nos"));
+                        order.setBillItemCount(((Number) row.get("item_count")).intValue());
                         order.setBillHasCancelled((Boolean) row.get("has_cancelled"));
                     });
         }

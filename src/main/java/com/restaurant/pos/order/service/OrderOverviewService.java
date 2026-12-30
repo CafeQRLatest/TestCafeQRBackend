@@ -88,7 +88,7 @@ public class OrderOverviewService {
                "  WHERE a.sg = 'COMPLETED' AND UPPER(COALESCE(p.isactive, 'Y')) <> 'N' " +
                "    AND UPPER(COALESCE(p.doc_status, '')) NOT IN ('VOID', 'VOIDED') " +
                "), pay_rows AS ( " +
-               "  SELECT " + at + "UPPER(COALESCE(NULLIF(TRIM(s.payment_method), ''), 'UNASSIGNED')) AS method, " +
+               "  SELECT " + (withTerminal ? "ap.terminal_id, " : "") + "UPPER(COALESCE(NULLIF(TRIM(s.payment_method), ''), 'UNASSIGNED')) AS method, " +
                "         COALESCE(s.amount, 0) AS total " +
                "  FROM ap JOIN payment_splits s ON s.payment_id = ap.id " +
                "  UNION ALL SELECT " + t + "pm, amt FROM ap WHERE pm <> 'MIXED' AND " + noSplit +
