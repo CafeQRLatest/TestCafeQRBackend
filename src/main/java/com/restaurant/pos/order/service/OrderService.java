@@ -3475,16 +3475,32 @@ public class OrderService {
         List<Invoice> existingInvoices = invoiceRepository.findByOrderId(saved.getId());
         for (Invoice existingInv : existingInvoices) {
             if (!"VOID".equalsIgnoreCase(existingInv.getStatus())) {
-                existingInv.setTotalAmount(preRoundOffTotal(saved));
-                existingInv.setAmountDue(saved.getGrandTotal());
-                existingInv.setRoundOffAmount(saved.getRoundOffAmount());
-                existingInv.setGrossAmount(saved.getGrossAmount());
-                existingInv.setTotalTaxAmount(saved.getTotalTaxAmount());
-                existingInv.setTotalDiscountAmount(saved.getTotalDiscountAmount());
-                existingInv.setTaxableAmount(computeTaxableSum(saved.getLines()));
-                invoiceRepository.save(existingInv);
-                accountingPostingService.replaceInvoiceJournal(saved, existingInv,
-                        "Invoice amount corrected after discount/roundoff");
+                BigDecimal newTotalAmount = preRoundOffTotal(saved);
+                BigDecimal newAmountDue = saved.getGrandTotal();
+                BigDecimal newRoundOff = saved.getRoundOffAmount();
+                BigDecimal newGross = saved.getGrossAmount();
+                BigDecimal newTax = saved.getTotalTaxAmount();
+                BigDecimal newDiscount = saved.getTotalDiscountAmount();
+                BigDecimal newTaxable = computeTaxableSum(saved.getLines());
+                boolean invoiceChanged = !amountEquals(existingInv.getTotalAmount(), newTotalAmount)
+                        || !amountEquals(existingInv.getAmountDue(), newAmountDue)
+                        || !amountEquals(existingInv.getRoundOffAmount(), newRoundOff)
+                        || !amountEquals(existingInv.getGrossAmount(), newGross)
+                        || !amountEquals(existingInv.getTotalTaxAmount(), newTax)
+                        || !amountEquals(existingInv.getTotalDiscountAmount(), newDiscount)
+                        || !amountEquals(existingInv.getTaxableAmount(), newTaxable);
+                if (invoiceChanged) {
+                    existingInv.setTotalAmount(newTotalAmount);
+                    existingInv.setAmountDue(newAmountDue);
+                    existingInv.setRoundOffAmount(newRoundOff);
+                    existingInv.setGrossAmount(newGross);
+                    existingInv.setTotalTaxAmount(newTax);
+                    existingInv.setTotalDiscountAmount(newDiscount);
+                    existingInv.setTaxableAmount(newTaxable);
+                    invoiceRepository.save(existingInv);
+                    accountingPostingService.replaceInvoiceJournal(saved, existingInv,
+                            "Invoice amount corrected after discount/roundoff");
+                }
                 linkedInvoice = existingInv;
             }
         }
@@ -4982,6 +4998,12 @@ public class OrderService {
                 throw new com.restaurant.pos.common.exception.StockWarningException(warnings);
             }
         }
+    }
+
+    private boolean amountEquals(BigDecimal a, BigDecimal b) {
+        if (a == null && b == null) return true;
+        if (a == null || b == null) return false;
+        return a.compareTo(b) == 0;
     }
 
     public void deductStockForSale(Order order) {

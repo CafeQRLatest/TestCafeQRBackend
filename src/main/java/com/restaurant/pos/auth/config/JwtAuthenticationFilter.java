@@ -85,9 +85,9 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         }
 
         try {
-            System.out.println("===> [DEBUG] JWT Filter: Found JWT (first 15 chars): " + jwt.substring(0, Math.min(jwt.length(), 15)) + "...");
+            log.debug("JWT Filter: Found JWT (first 15 chars): {}...", jwt.substring(0, Math.min(jwt.length(), 15)));
             final String userEmail = jwtService.extractUsername(jwt);
-            System.out.println("===> [DEBUG] JWT Filter: Extracted user: " + userEmail);
+            log.debug("JWT Filter: Extracted user: {}", userEmail);
 
             // Scoped tokens that are not normal logins. Fail closed: QR guest tokens and unknown scopes never
             // authenticate here. On public paths the request continues anonymously, as it would without a token.
@@ -130,7 +130,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 });
                 if (clientIdStr != null) {
                     TenantContext.setCurrentTenant(UUID.fromString(clientIdStr));
-                    System.out.println("===> [DEBUG] JWT Filter: Set Tenant via clientId: " + clientIdStr);
+                    log.debug("JWT Filter: Set Tenant via clientId: {}", clientIdStr);
                 }
 
                 String orgIdStr = jwtService.extractClaim(jwt, claims -> {
@@ -139,15 +139,15 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 });
                 if (orgIdStr != null) {
                     TenantContext.setCurrentOrg(UUID.fromString(orgIdStr));
-                    System.out.println("===> [DEBUG] JWT Filter: Set Org via orgId: " + orgIdStr);
+                    log.debug("JWT Filter: Set Org via orgId: {}", orgIdStr);
                 }
             } catch (Exception e) {
-                System.out.println("===> [DEBUG] JWT Filter: Error extracting claims: " + e.getMessage());
+                log.debug("JWT Filter: Error extracting claims: {}", e.getMessage());
             }
 
             if (userEmail != null && SecurityContextHolder.getContext().getAuthentication() == null) {
                 UserDetails userDetails = this.userDetailsService.loadUserByUsername(userEmail);
-                System.out.println("===> [DEBUG] JWT Filter: Loaded user: " + userEmail + " with roles: " + userDetails.getAuthorities());
+                log.debug("JWT Filter: Loaded user: {} with roles: {}", userEmail, userDetails.getAuthorities());
 
                 if (jwtService.isTokenValid(jwt, userDetails)) {
                     UsernamePasswordAuthenticationToken authToken = new UsernamePasswordAuthenticationToken(
@@ -157,28 +157,28 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                     );
                     authToken.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
                     SecurityContextHolder.getContext().setAuthentication(authToken);
-                    System.out.println("===> [DEBUG] JWT Filter: SUCCESS - Authentication set");
+                    log.debug("JWT Filter: SUCCESS - Authentication set");
                 } else {
-                    System.out.println("===> [DEBUG] JWT Filter: Token invalid for user: " + userEmail);
+                    log.debug("JWT Filter: Token invalid for user: {}", userEmail);
                 }
             }
             filterChain.doFilter(request, response);
         } catch (ExpiredJwtException e) {
-            System.out.println("===> [DEBUG] JWT Filter: Token expired: " + e.getMessage());
+            log.debug("JWT Filter: Token expired: {}", e.getMessage());
             if (isPublicPath(path)) {
                 filterChain.doFilter(request, response);
             } else {
                 sendErrorResponse(request, response, "JWT token has expired", HttpServletResponse.SC_UNAUTHORIZED);
             }
         } catch (MalformedJwtException e) {
-            System.out.println("===> [DEBUG] JWT Filter: Malformed token: " + e.getMessage());
+            log.debug("JWT Filter: Malformed token: {}", e.getMessage());
             if (isPublicPath(path)) {
                 filterChain.doFilter(request, response);
             } else {
                 sendErrorResponse(request, response, "Invalid JWT token", HttpServletResponse.SC_UNAUTHORIZED);
             }
         } catch (SignatureException e) {
-            System.out.println("===> [DEBUG] JWT Filter: Invalid signature: " + e.getMessage());
+            log.debug("JWT Filter: Invalid signature: {}", e.getMessage());
             if (isPublicPath(path)) {
                 filterChain.doFilter(request, response);
             } else {

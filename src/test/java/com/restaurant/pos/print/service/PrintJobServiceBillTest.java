@@ -33,13 +33,15 @@ import static org.mockito.Mockito.*;
 class PrintJobServiceBillTest {
 
     private final UUID clientId = UUID.randomUUID();
+    private PrintJobRepository jobs;
     private PrintJobService service;
 
     @BeforeEach
     void setUp() {
         TenantContext.setCurrentTenant(clientId);
-        PrintJobRepository jobs = mock(PrintJobRepository.class);
+        jobs = mock(PrintJobRepository.class);
         when(jobs.save(any())).thenAnswer(i -> i.getArgument(0));
+        when(jobs.saveAll(any())).thenAnswer(i -> i.getArgument(0));
         TimezoneResolver timezone = mock(TimezoneResolver.class);
         when(timezone.resolveTimezone(any(), any())).thenReturn(ZoneId.of("UTC"));
         service = new PrintJobService(jobs, mock(PrintJobAttemptRepository.class), mock(OrderRepository.class),
@@ -109,5 +111,40 @@ class PrintJobServiceBillTest {
 
         assertThat(combined.getDedupeKey()).startsWith("bill-").isNotEqualTo(single.getDedupeKey());
         assertThat(combined.getOrderId()).isEqualTo(first.getId());
+    }
+
+    @Test
+    void claimJobsFiltersByRequestedKindsAndSetsLeaseExpiry() {
+        PrintJob kot = PrintJob.builder().id(UUID.randomUUID())
+                .jobKind(com.restaurant.pos.print.domain.PrintJobKind.KOT)
+                .status(com.restaurant.pos.print.domain.PrintJobStatus.PENDING)
+                .attempts(0)
+                .build();
+        when(jobs.findClaimable(eq(clientId), any(), anyList(),
+                eq(List.of(com.restaurant.pos.print.domain.PrintJobKind.KOT)), any(), any(), any()))
+                .thenReturn(List.of(kot));
+
+        List<PrintJob> claimed = service.claimJobs(3, List.of("KOT"));
+
+        assertThat(claimed).hasSize(1);
+        assertThat(claimed.get(0).getStatus()).isEqualTo(com.restaurant.pos.print.domain.PrintJobStatus.CLAIMED);
+        assertThat(claimed.get(0).getLeaseExpiresAt()).isNotNull();
+        assertThat(claimed.get(0).getAttempts()).isEqualTo(1);
+    }
+
+    @Test
+    void markStaleClaimedJobsAmbiguousMovesTimedOutRowsWithoutRequeuing() {
+        PrintJob stale = PrintJob.builder().id(UUID.randomUUID())
+                .jobKind(com.restaurant.pos.print.domain.PrintJobKind.BILL)
+                .status(com.restaurant.pos.print.domain.PrintJobStatus.CLAIMED)
+                .build();
+        when(jobs.findStaleClaimed(eq(com.restaurant.pos.print.domain.PrintJobStatus.CLAIMED), any(), any()))
+                .thenReturn(List.of(stale));
+
+        service.markStaleClaimedJobsAmbiguous();
+
+        assertThat(stale.getStatus()).isEqualTo(com.restaurant.pos.print.domain.PrintJobStatus.HELD_AMBIGUOUS);
+        assertThat(stale.getAmbiguous()).isTrue();
+        verify(jobs).saveAll(List.of(stale));
     }
 }

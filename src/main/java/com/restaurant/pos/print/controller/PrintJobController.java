@@ -70,8 +70,10 @@ public class PrintJobController {
     }
 
     @PostMapping("/claim")
-    public ResponseEntity<ApiResponse<List<Map<String, Object>>>> claim(@RequestParam(defaultValue = "3") int limit) {
-        List<PrintJob> jobs = printJobService.claimJobs(limit);
+    public ResponseEntity<ApiResponse<List<Map<String, Object>>>> claim(
+            @RequestParam(defaultValue = "3") int limit,
+            @RequestParam(required = false) List<String> kinds) {
+        List<PrintJob> jobs = printJobService.claimJobs(limit, kinds);
         List<Map<String, Object>> mapped = jobs.stream()
                 .map(printJobService::describe)
                 .toList();
@@ -82,7 +84,7 @@ public class PrintJobController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> markFailed(
             @PathVariable UUID id,
             @RequestBody PrintJobStatusRequest request) {
-        PrintJob job = printJobService.markFailed(id, request.getMessage());
+        PrintJob job = printJobService.markFailed(id, request.getMessage(), request.getFailureCode());
         return ResponseEntity.ok(ApiResponse.success(printJobService.describe(job)));
     }
 }

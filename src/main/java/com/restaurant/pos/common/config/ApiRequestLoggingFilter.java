@@ -20,10 +20,14 @@ public class ApiRequestLoggingFilter extends OncePerRequestFilter {
     private static final List<String> HIGH_RISK_PREFIXES = List.of(
             "/api/v1/orders/sales/live",
             "/api/v1/orders/history",
+            "/api/v1/pos/sale",
+            "/api/v1/print-jobs/claim",
             "/api/v1/sync/bootstrap",
             "/api/v1/sync/changes",
             "/api/v1/reports"
     );
+
+    private static final long SLOW_REQUEST_THRESHOLD_MS = 250L;
 
     @Value("${app.observability.log-all-api-requests:false}")
     private boolean logAllApiRequests;
@@ -51,7 +55,8 @@ public class ApiRequestLoggingFilter extends OncePerRequestFilter {
             int status = wrapped.getStatus();
 
             String message = "api_request method={} route={} status={} durationMs={} responseBytes={}";
-            if (logAllApiRequests || isHighRisk(path)) {
+            boolean isNoisyPollOrStream = path.startsWith("/api/v1/print-jobs/pulse") || path.endsWith("/stream");
+            if (logAllApiRequests || (!isNoisyPollOrStream && (isHighRisk(path) || isMutating(method) || durationMs >= SLOW_REQUEST_THRESHOLD_MS))) {
                 log.info(message, method, route, status, durationMs, responseBytes);
             } else {
                 log.debug(message, method, route, status, durationMs, responseBytes);
@@ -63,5 +68,12 @@ public class ApiRequestLoggingFilter extends OncePerRequestFilter {
 
     private boolean isHighRisk(String path) {
         return HIGH_RISK_PREFIXES.stream().anyMatch(path::startsWith);
+    }
+
+    private boolean isMutating(String method) {
+        return "POST".equalsIgnoreCase(method)
+                || "PUT".equalsIgnoreCase(method)
+                || "PATCH".equalsIgnoreCase(method)
+                || "DELETE".equalsIgnoreCase(method);
     }
 }

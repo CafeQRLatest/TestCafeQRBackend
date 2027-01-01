@@ -27,6 +27,7 @@ import lombok.extern.slf4j.Slf4j;
 import java.util.ArrayList;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -131,6 +132,11 @@ public class PrintJobService {
 
     @Transactional
     public List<PrintJob> claimJobs(int limit) {
+        return claimJobs(limit, null);
+    }
+
+    @Transactional
+    public List<PrintJob> claimJobs(int limit, List<String> requestedKinds) {
         UUID clientId = TenantContext.getCurrentTenant();
         if (clientId == null) {
             return List.of();
@@ -139,6 +145,11 @@ public class PrintJobService {
         UUID terminalId = TenantContext.getCurrentTerminal();
         int boundedLimit = Math.max(1, Math.min(limit <= 0 ? 5 : limit, 20));
 
+        List<PrintJobKind> jobKinds = resolveClaimableKinds(requestedKinds);
+        if (jobKinds.isEmpty()) {
+            return List.of();
+        }
+
         LocalDateTime now = LocalDateTime.now();
         LocalDateTime cutoffTime = now.minusMinutes(30);
 
@@ -146,7 +157,7 @@ public class PrintJobService {
                 clientId,
                 orgId,
                 List.of(PrintJobStatus.PENDING, PrintJobStatus.RETRY),
-                List.of(PrintJobKind.KOT, PrintJobKind.BILL, PrintJobKind.INVOICE),
+                jobKinds,
                 now,
                 cutoffTime,
                 PageRequest.of(0, boundedLimit)
@@ -160,9 +171,51 @@ public class PrintJobService {
             job.setStatus(PrintJobStatus.CLAIMED);
             job.setClaimedByTerminalId(terminalId);
             job.setClaimedAt(now);
+            job.setLeaseExpiresAt(now.plusMinutes(5));
             job.setAttempts((job.getAttempts() == null ? 0 : job.getAttempts()) + 1);
         }
         return printJobRepository.saveAll(jobs);
+    }
+
+    private List<PrintJobKind> resolveClaimableKinds(List<String> requestedKinds) {
+        List<PrintJobKind> defaults = List.of(PrintJobKind.KOT, PrintJobKind.BILL, PrintJobKind.INVOICE);
+        if (requestedKinds == null || requestedKinds.isEmpty()) {
+            return defaults;
+        }
+        List<PrintJobKind> resolved = new ArrayList<>();
+        for (String raw : requestedKinds) {
+            if (raw == null || raw.isBlank()) continue;
+            for (String token : raw.split(",")) {
+                String trimmed = token.trim().toUpperCase();
+                if (trimmed.isEmpty()) continue;
+                try {
+                    PrintJobKind kind = PrintJobKind.valueOf(trimmed);
+                    if (defaults.contains(kind) && !resolved.contains(kind)) {
+                        resolved.add(kind);
+                    }
+                } catch (IllegalArgumentException ignored) {
+                }
+            }
+        }
+        return resolved;
+    }
+
+    @Scheduled(fixedDelay = 60000, initialDelay = 60000)
+    @Transactional
+    public void markStaleClaimedJobsAmbiguous() {
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime legacyCutoff = now.minusMinutes(5);
+        List<PrintJob> stale = printJobRepository.findStaleClaimed(PrintJobStatus.CLAIMED, now, legacyCutoff);
+        if (stale.isEmpty()) {
+            return;
+        }
+        for (PrintJob job : stale) {
+            job.setStatus(PrintJobStatus.HELD_AMBIGUOUS);
+            job.setAmbiguous(true);
+            job.setErrorMessage("Print acknowledgement timed out while CLAIMED; held to prevent duplicate print");
+        }
+        printJobRepository.saveAll(stale);
+        log.warn("Marked {} stale CLAIMED print job(s) as HELD_AMBIGUOUS", stale.size());
     }
 
     @Transactional
@@ -205,9 +258,17 @@ public class PrintJobService {
 
     @Transactional
     public PrintJob markFailed(UUID id, String message) {
+        return markFailed(id, message, null);
+    }
+
+    @Transactional
+    public PrintJob markFailed(UUID id, String message, String failureCode) {
         PrintJob job = getJob(id);
         job.setStatus(PrintJobStatus.FAILED);
         job.setErrorMessage(message == null || message.isBlank() ? "Printing failed" : message);
+        if (failureCode != null && !failureCode.isBlank()) {
+            job.setFailureCode(failureCode);
+        }
         job.setNextAttemptAt(null);
         return printJobRepository.save(job);
     }
@@ -387,6 +448,10 @@ public class PrintJobService {
 
     private PrintJob persistJob(Order order, Map<String, Object> snapshot, PrintJobKind kind, String reason,
                                 String dedupeKey, UUID clientId, String printerProfileId) {
+        var existing = printJobRepository.findByClientIdAndDedupeKey(clientId, dedupeKey);
+        if (existing.isPresent()) {
+            return existing.get();
+        }
         try {
             Map<String, Object> payloadMap = new LinkedHashMap<>();
             payloadMap.put("order", snapshot != null ? snapshot : orderSnapshot(order, kind));
@@ -450,6 +515,10 @@ public class PrintJobService {
     }
 
     private PrintJob createKotEditJob(Order order, List<OrderLine> addedLines, List<OrderLine> removedLines, String reason, String dedupeKey, UUID clientId, String printerProfileId) {
+        var existing = printJobRepository.findByClientIdAndDedupeKey(clientId, dedupeKey);
+        if (existing.isPresent()) {
+            return existing.get();
+        }
         try {
             Map<String, Object> orderSnap = orderSnapshot(order, PrintJobKind.KOT);
             List<Map<String, Object>> addedSnaps = addedLines == null

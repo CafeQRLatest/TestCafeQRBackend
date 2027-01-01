@@ -1,5 +1,7 @@
 package com.restaurant.pos.pos.sale.command;
 
+import com.restaurant.pos.common.dto.ConfigurationDto;
+import com.restaurant.pos.common.service.SystemConfigurationService;
 import com.restaurant.pos.order.domain.Order;
 import com.restaurant.pos.order.dto.CreateOrderRequest;
 import com.restaurant.pos.order.dto.IdempotentCreateResult;
@@ -49,6 +51,7 @@ public class PosSaleCommandService {
     private final OutboxService outboxService;
     private final PosCacheInvalidationService cacheInvalidationService;
     private final ChannelAvailabilityGuard channelAvailabilityGuard;
+    private final SystemConfigurationService configurationService;
 
     /**
      * Creates a new sale order using the transaction-first pipeline and transactional outbox.
@@ -198,25 +201,36 @@ public class PosSaleCommandService {
     private void schedulePostCommitCacheInvalidation(UUID clientId, UUID orgId) {
         if (clientId == null) return;
 
-        if (TransactionSynchronizationManager.isActualTransactionActive()) {
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    try {
-                        cacheInvalidationService.invalidateProducts(clientId, orgId);
-                        cacheInvalidationService.invalidateTables(clientId, orgId);
-                    } catch (Exception e) {
-                        log.warn("POS cache invalidation error after commit: {}", e.getMessage());
-                    }
-                }
-            });
-        } else {
+        boolean inventoryEnabled = false;
+        try {
+            ConfigurationDto config = configurationService.getConfigurationForClientAndBranch(clientId, orgId);
+            inventoryEnabled = config != null && config.isInventoryEnabled();
+        } catch (Exception e) {
+            log.debug("Could not resolve inventoryEnabled for cache invalidation: {}", e.getMessage());
+            inventoryEnabled = true;
+        }
+        final boolean shouldInvalidateProducts = inventoryEnabled;
+
+        Runnable invalidate = () -> {
             try {
-                cacheInvalidationService.invalidateProducts(clientId, orgId);
+                if (shouldInvalidateProducts) {
+                    cacheInvalidationService.invalidateProducts(clientId, orgId);
+                }
                 cacheInvalidationService.invalidateTables(clientId, orgId);
             } catch (Exception e) {
                 log.warn("POS cache invalidation error: {}", e.getMessage());
             }
+        };
+
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    invalidate.run();
+                }
+            });
+        } else {
+            invalidate.run();
         }
     }
 

@@ -5,7 +5,9 @@ import com.restaurant.pos.order.dto.CreateOrderRequest;
 import com.restaurant.pos.order.dto.IdempotentCreateResult;
 import com.restaurant.pos.order.dto.OrderDtoMapper;
 import com.restaurant.pos.order.dto.OrderResponseDto;
+import com.restaurant.pos.common.dto.ConfigurationDto;
 import com.restaurant.pos.common.exception.BusinessException;
+import com.restaurant.pos.common.service.SystemConfigurationService;
 import com.restaurant.pos.common.tenant.TenantContext;
 import com.restaurant.pos.order.domain.OrderLine;
 import com.restaurant.pos.order.domain.OrderType;
@@ -46,6 +48,7 @@ class PosSaleCommandServiceTest {
     private OutboxService outboxService;
     private PosCacheInvalidationService cacheInvalidationService;
     private ProductRepository productRepository;
+    private SystemConfigurationService configurationService;
     private PosSaleCommandService service;
 
     private UUID clientId;
@@ -61,11 +64,13 @@ class PosSaleCommandServiceTest {
         outboxService = mock(OutboxService.class);
         cacheInvalidationService = mock(PosCacheInvalidationService.class);
         productRepository = mock(ProductRepository.class);
+        configurationService = mock(SystemConfigurationService.class);
 
         service = new PosSaleCommandService(
                 orderService, orderDtoMapper, fingerprintService,
                 outboxService, cacheInvalidationService,
-                new ChannelAvailabilityGuard(productRepository)
+                new ChannelAvailabilityGuard(productRepository),
+                configurationService
         );
 
         clientId = UUID.randomUUID();
@@ -500,5 +505,31 @@ class PosSaleCommandServiceTest {
         assertThat(types).contains("ORDER_SETTLED_NOTIFICATION");
         // Credit order should NOT get loyalty
         assertThat(types).doesNotContain("ORDER_SETTLED");
+    }
+
+    @Test
+    void inventoryDisabled_skipsProductCacheInvalidationButRefreshesTables() {
+        ConfigurationDto cfg = new ConfigurationDto();
+        cfg.setInventoryEnabled(false);
+        when(configurationService.getConfigurationForClientAndBranch(clientId, orgId)).thenReturn(cfg);
+        stubCreateOrderReturning(buildOrder("CONFIRMED", "PENDING", null, false, null));
+
+        service.createSaleOrder(buildRequest(), "idem-key-inv-off");
+
+        verify(cacheInvalidationService, never()).invalidateProducts(clientId, orgId);
+        verify(cacheInvalidationService).invalidateTables(clientId, orgId);
+    }
+
+    @Test
+    void inventoryEnabled_invalidatesProductsAndTables() {
+        ConfigurationDto cfg = new ConfigurationDto();
+        cfg.setInventoryEnabled(true);
+        when(configurationService.getConfigurationForClientAndBranch(clientId, orgId)).thenReturn(cfg);
+        stubCreateOrderReturning(buildOrder("CONFIRMED", "PENDING", null, false, null));
+
+        service.createSaleOrder(buildRequest(), "idem-key-inv-on");
+
+        verify(cacheInvalidationService).invalidateProducts(clientId, orgId);
+        verify(cacheInvalidationService).invalidateTables(clientId, orgId);
     }
 }

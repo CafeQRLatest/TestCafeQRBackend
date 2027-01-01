@@ -9,6 +9,12 @@
 # IMPORTANT: Copy .env.production.example → .env before first run.
 # ──────────────────────────────────────────────────────────────
 
+x-default-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
 services:
 
   # ── Reverse Proxy (Caddy — automatic HTTPS via Let's Encrypt) ──
@@ -16,6 +22,7 @@ services:
     image: caddy:2-alpine
     container_name: cafeqr-caddy
     restart: unless-stopped
+    logging: *default-logging
     environment:
       # Defaults to HTTP on any host/IP. Set CADDY_SITE_ADDRESS=your-domain.com
       # in .env after DNS is ready to enable automatic HTTPS.
@@ -44,6 +51,7 @@ services:
     image: ${BACKEND_IMAGE:-ghcr.io/cafeqrllp/cafeqr-backend:latest}
     container_name: cafeqr-backend
     restart: unless-stopped
+    logging: *default-logging
     env_file: .env
     environment:
       # JVM tuning for VPS
@@ -89,6 +97,7 @@ services:
     image: postgres:15-alpine
     container_name: cafeqr-db
     restart: unless-stopped
+    logging: *default-logging
     shm_size: 128mb
     environment:
       POSTGRES_DB: ${DB_NAME:-pos_db}
@@ -133,6 +142,7 @@ services:
     image: redis:7-alpine
     container_name: cafeqr-redis
     restart: unless-stopped
+    logging: *default-logging
     command: >
       redis-server
         --maxmemory 128mb
@@ -161,6 +171,7 @@ services:
       dockerfile: Dockerfile
     container_name: cafeqr-whatsapp-gateway
     restart: unless-stopped
+    logging: *default-logging
     environment:
       # One WhatsApp number per branch (org_<id>) instead of one shared number for all orgs
       - WAHA_MULTI_SESSION=${WAHA_MULTI_SESSION:-true}

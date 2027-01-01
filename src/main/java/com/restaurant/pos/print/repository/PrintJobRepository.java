@@ -128,4 +128,16 @@ public interface PrintJobRepository extends JpaRepository<PrintJob, UUID> {
             UUID stationId,
             Collection<PrintJobStatus> statuses
     );
+
+    @Query("""
+            SELECT p FROM PrintJob p
+            WHERE p.status = :status
+              AND ((p.leaseExpiresAt IS NOT NULL AND p.leaseExpiresAt < :now)
+                   OR (p.leaseExpiresAt IS NULL AND p.claimedAt < :cutoff))
+            """)
+    List<PrintJob> findStaleClaimed(
+            @Param("status") PrintJobStatus status,
+            @Param("now") LocalDateTime now,
+            @Param("cutoff") LocalDateTime cutoff
+    );
 }

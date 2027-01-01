@@ -64,85 +64,101 @@ public class PrintEventConsumer {
                 .anyMatch(value -> kind.name().equalsIgnoreCase(value) || ("BILL".equalsIgnoreCase(kind.name()) && "SETTLE".equalsIgnoreCase(value)));
     }
 
+    private void withEventContext(OutboxEvent event, Runnable action) {
+        TenantContext.setCurrentTenant(event.getClientId());
+        TenantContext.setCurrentOrg(event.getOrgId());
+        try {
+            action.run();
+        } finally {
+            TenantContext.clear();
+        }
+    }
+
     private void handleOrderConfirmed(OutboxEvent event) {
         if (isAlreadyProcessed(event)) return;
 
-        Order order = loadOrder(event);
-        if (order == null) {
+        withEventContext(event, () -> {
+            Order order = loadOrder(event);
+            if (order == null) {
+                markProcessed(event);
+                return;
+            }
+
+            if (shouldSkipAutoPrint(order, PrintJobKind.KOT)) {
+                log.info("[PrintConsumer] Skipping outbox KOT print for order {} because requester will print locally", order.getId());
+                markProcessed(event);
+                return;
+            }
+
+            try {
+                printJobService.enqueueForOrder(order, PrintJobKind.KOT, "outbox");
+                log.info("[PrintConsumer] Enqueued KOT print job for order {}", order.getId());
+            } catch (Exception e) {
+                log.error("[PrintConsumer] Failed to enqueue KOT print for order {} — {}",
+                        order.getId(), e.getMessage(), e);
+                throw e; // Let outbox retry
+            }
+
             markProcessed(event);
-            return;
-        }
-
-        if (shouldSkipAutoPrint(order, PrintJobKind.KOT)) {
-            log.info("[PrintConsumer] Skipping outbox KOT print for order {} because requester will print locally", order.getId());
-            markProcessed(event);
-            return;
-        }
-
-        try {
-            printJobService.enqueueForOrder(order, PrintJobKind.KOT, "outbox");
-            log.info("[PrintConsumer] Enqueued KOT print job for order {}", order.getId());
-        } catch (Exception e) {
-            log.error("[PrintConsumer] Failed to enqueue KOT print for order {} — {}",
-                    order.getId(), e.getMessage(), e);
-            throw e; // Let outbox retry
-        }
-
-        markProcessed(event);
+        });
     }
 
     private void handleOrderBilled(OutboxEvent event) {
         if (isAlreadyProcessed(event)) return;
 
-        Order order = loadOrder(event);
-        if (order == null) {
+        withEventContext(event, () -> {
+            Order order = loadOrder(event);
+            if (order == null) {
+                markProcessed(event);
+                return;
+            }
+
+            if (shouldSkipAutoPrint(order, PrintJobKind.BILL)) {
+                log.info("[PrintConsumer] Skipping outbox BILL print for order {} because requester will print locally", order.getId());
+                markProcessed(event);
+                return;
+            }
+
+            try {
+                printJobService.enqueueForOrder(order, PrintJobKind.BILL, "outbox");
+                log.info("[PrintConsumer] Enqueued BILL print job for order {}", order.getId());
+            } catch (Exception e) {
+                log.error("[PrintConsumer] Failed to enqueue BILL print for order {} — {}",
+                        order.getId(), e.getMessage(), e);
+                throw e;
+            }
+
             markProcessed(event);
-            return;
-        }
-
-        if (shouldSkipAutoPrint(order, PrintJobKind.BILL)) {
-            log.info("[PrintConsumer] Skipping outbox BILL print for order {} because requester will print locally", order.getId());
-            markProcessed(event);
-            return;
-        }
-
-        try {
-            printJobService.enqueueForOrder(order, PrintJobKind.BILL, "outbox");
-            log.info("[PrintConsumer] Enqueued BILL print job for order {}", order.getId());
-        } catch (Exception e) {
-            log.error("[PrintConsumer] Failed to enqueue BILL print for order {} — {}",
-                    order.getId(), e.getMessage(), e);
-            throw e;
-        }
-
-        markProcessed(event);
+        });
     }
 
     private void handleOrderSettledPrint(OutboxEvent event) {
         if (isAlreadyProcessed(event)) return;
 
-        Order order = loadOrder(event);
-        if (order == null) {
+        withEventContext(event, () -> {
+            Order order = loadOrder(event);
+            if (order == null) {
+                markProcessed(event);
+                return;
+            }
+
+            if (shouldSkipAutoPrint(order, PrintJobKind.BILL)) {
+                log.info("[PrintConsumer] Skipping outbox receipt print for settled order {} because requester will print locally", order.getId());
+                markProcessed(event);
+                return;
+            }
+
+            try {
+                printJobService.enqueueForOrder(order, PrintJobKind.BILL, "outbox");
+                log.info("[PrintConsumer] Enqueued receipt print job for settled order {}", order.getId());
+            } catch (Exception e) {
+                log.error("[PrintConsumer] Failed to enqueue receipt print for order {} — {}",
+                        order.getId(), e.getMessage(), e);
+                throw e;
+            }
+
             markProcessed(event);
-            return;
-        }
-
-        if (shouldSkipAutoPrint(order, PrintJobKind.BILL)) {
-            log.info("[PrintConsumer] Skipping outbox receipt print for settled order {} because requester will print locally", order.getId());
-            markProcessed(event);
-            return;
-        }
-
-        try {
-            printJobService.enqueueForOrder(order, PrintJobKind.BILL, "outbox");
-            log.info("[PrintConsumer] Enqueued receipt print job for settled order {}", order.getId());
-        } catch (Exception e) {
-            log.error("[PrintConsumer] Failed to enqueue receipt print for order {} — {}",
-                    order.getId(), e.getMessage(), e);
-            throw e;
-        }
-
-        markProcessed(event);
+        });
     }
 
     private Order loadOrder(OutboxEvent event) {
@@ -153,17 +169,11 @@ public class PrintEventConsumer {
             return null;
         }
 
-        try {
-            TenantContext.setCurrentTenant(event.getClientId());
-            TenantContext.setCurrentOrg(event.getOrgId());
-            if (event.getOrgId() != null) {
-                return orderRepository.findByIdAndClientIdAndOrgId(orderId, event.getClientId(), event.getOrgId())
-                        .orElseGet(() -> orderRepository.findByIdAndClientId(orderId, event.getClientId()).orElse(null));
-            } else {
-                return orderRepository.findByIdAndClientId(orderId, event.getClientId()).orElse(null);
-            }
-        } finally {
-            TenantContext.clear();
+        if (event.getOrgId() != null) {
+            return orderRepository.findByIdAndClientIdAndOrgId(orderId, event.getClientId(), event.getOrgId())
+                    .orElseGet(() -> orderRepository.findByIdAndClientId(orderId, event.getClientId()).orElse(null));
+        } else {
+            return orderRepository.findByIdAndClientId(orderId, event.getClientId()).orElse(null);
         }
     }
 

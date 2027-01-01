@@ -4,6 +4,7 @@ import com.restaurant.pos.common.dto.ApiResponse;
 import com.restaurant.pos.print.exception.PrintConfigurationConflictException;
 import com.restaurant.pos.print.exception.PrintStationAuthenticationException;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -11,6 +12,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.async.AsyncRequestTimeoutException;
 import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.core.AuthenticationException;
 import java.util.stream.Collectors;
@@ -145,8 +147,19 @@ public class GlobalExceptionHandler {
                 .body(ApiResponse.error(message));
     }
 
+    @ExceptionHandler(AsyncRequestTimeoutException.class)
+    public void handleAsyncRequestTimeout(AsyncRequestTimeoutException ex, HttpServletRequest request) {
+        log.debug("Async request timed out: uri={}", request != null ? request.getRequestURI() : "unknown");
+    }
+
     @ExceptionHandler(org.springframework.security.access.AccessDeniedException.class)
-    public ResponseEntity<ApiResponse<Void>> handleAccessDeniedException(org.springframework.security.access.AccessDeniedException ex) {
+    public ResponseEntity<ApiResponse<Void>> handleAccessDeniedException(
+            org.springframework.security.access.AccessDeniedException ex,
+            HttpServletResponse response) {
+        if (response != null && response.isCommitted()) {
+            log.debug("Access denied after response committed: {}", ex.getMessage());
+            return null;
+        }
         log.warn("Access denied: {}", ex.getMessage());
         return ResponseEntity.status(HttpStatus.FORBIDDEN)
                 .body(ApiResponse.error("You do not have permission to access this resource."));
@@ -176,7 +189,11 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(Exception.class)
-    public ResponseEntity<ApiResponse<Void>> handleGenericException(Exception ex, HttpServletRequest request) {
+    public ResponseEntity<ApiResponse<Void>> handleGenericException(Exception ex, HttpServletRequest request, HttpServletResponse response) {
+        if (response != null && response.isCommitted()) {
+            log.debug("Exception after response committed: uri={} type={}", request.getRequestURI(), ex.getClass().getSimpleName());
+            return null;
+        }
         String errorId = java.util.UUID.randomUUID().toString().substring(0, 8).toUpperCase();
         Throwable root = ex;
         while (root.getCause() != null && root.getCause() != root) {
