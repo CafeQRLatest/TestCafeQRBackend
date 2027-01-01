@@ -514,7 +514,7 @@ class PosSaleCommandServiceTest {
         when(configurationService.getConfigurationForClientAndBranch(clientId, orgId)).thenReturn(cfg);
         stubCreateOrderReturning(buildOrder("CONFIRMED", "PENDING", null, false, null));
 
-        service.createSaleOrder(buildRequest(), "idem-key-inv-off");
+        service.createSaleOrder(buildRequest(), "idem-key-1");
 
         verify(cacheInvalidationService, never()).invalidateProducts(clientId, orgId);
         verify(cacheInvalidationService).invalidateTables(clientId, orgId);
@@ -527,7 +527,7 @@ class PosSaleCommandServiceTest {
         when(configurationService.getConfigurationForClientAndBranch(clientId, orgId)).thenReturn(cfg);
         stubCreateOrderReturning(buildOrder("CONFIRMED", "PENDING", null, false, null));
 
-        service.createSaleOrder(buildRequest(), "idem-key-inv-on");
+        service.createSaleOrder(buildRequest(), "idem-key-1");
 
         verify(cacheInvalidationService).invalidateProducts(clientId, orgId);
         verify(cacheInvalidationService).invalidateTables(clientId, orgId);
